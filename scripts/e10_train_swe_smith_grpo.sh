@@ -61,8 +61,12 @@ E10_GATE="${E10_GATE:-}"
 case "$E10_GATE" in
     g1) MAX_STEPS=1; RUN_NAME=exp-10_arm-g1smokegrpo_split-tenacitytrain_seed-0 ;;
     g2) MAX_STEPS=3; RUN_NAME=exp-10_arm-g2smokegrpo_split-tenacitytrain_seed-0 ;;
+    # Codex harness copy (~/e10-cx): the same gates with the Codex student
+    # (codex_agent_server.py, set by gate_run_codex.sh); not authorized by A4.
+    g1codex) MAX_STEPS=1; RUN_NAME=exp-10_arm-g1smokegrpocodex_split-tenacitytrain_seed-0 ;;
+    g2codex) MAX_STEPS=3; RUN_NAME=exp-10_arm-g2smokegrpocodex_split-tenacitytrain_seed-0 ;;
     "") MAX_STEPS="" ;;
-    *) echo "E10_GATE must be g1 or g2 (amendment A4), got '$E10_GATE'." >&2; exit 2 ;;
+    *) echo "E10_GATE must be g1 or g2 (amendment A4), or g1codex/g2codex, got '$E10_GATE'." >&2; exit 2 ;;
 esac
 CKPT_ROOT="${CKPT_ROOT:-$HOME/e10-work/ckpts}"
 EXPORT_ROOT="${EXPORT_ROOT:-$HOME/e10-work/exports}"
