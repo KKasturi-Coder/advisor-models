@@ -3,6 +3,7 @@
 Sources, made by ~/e10-cx-work/stub (see FINDINGS.md there):
   requests-default.jsonl   first request, default config (9 tools)
   requests-shell.jsonl     first request, shell-only config (exec_command, write_stdin)
+  requests-pane1.jsonl     first request, codex_session.codex_config's config
   requests-session.jsonl   8 requests of a scripted shell-only session in a tiny
                            repo: ls, a failing cat, a failing pytest, a sed fix,
                            a passing pytest, a command still running at its
@@ -44,6 +45,7 @@ def main():
     OUT.mkdir(exist_ok=True)
     for src, dst in (("requests-default.jsonl", "request_default.jsonl"),
                      ("requests-shell.jsonl", "request_shell.jsonl"),
+                     ("requests-pane1.jsonl", "request_codex_config.jsonl"),
                      ("requests-session.jsonl", "session_shell.jsonl")):
         bodies = [clean(json.loads(line)["body"]) for line in open(STUB / src)]
         with open(OUT / dst, "w") as f:
