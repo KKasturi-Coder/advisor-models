@@ -24,7 +24,9 @@ What the request to the model looks like (``prepare_body``):
     most one command, as in mini-swe-agent;
   - no reasoning fields (the student does not reason);
   - every advice given so far re-applied: Codex resends its own history on each
-    request, without the advice (``codex_proxy`` explains the keying).
+    request, without the advice (``codex_proxy`` explains the keying);
+  - the input reshaped for Qwen3-Coder's chat template as vLLM 0.20 renders it
+    (``student_input``; ~/e10-cx-work/vllm-check/FINDINGS.md).
 
 A session ends when Codex exits, the 40-step cap is hit (request 41 is refused,
 as in E7), or ``fail`` is called. Errors E7's Codex runner treated as
@@ -34,12 +36,13 @@ No Flask, Docker, Codex or network: unit-tested offline.
 """
 
 import copy
+import json
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .codex_features import record_new_items, tool_names
-from .codex_proxy import append_text, format_advice, history_to_messages, item_key
+from .codex_proxy import _parts_text, append_text, format_advice, history_to_messages, item_key
 from .config import build_advisor_observation
 from .features import FeatureTracker
 
@@ -105,9 +108,82 @@ def apply_advice(items: List[Dict[str, Any]], advice: List[Tuple[str, str]]) -> 
     return items, lost
 
 
+def _tool_arguments(raw: Any) -> str:
+    """A past call's arguments as a JSON object string vLLM can parse.
+
+    vLLM 0.20 json.loads every past tool call's arguments before rendering the
+    chat template (chat_utils._postprocess_messages); one call the student
+    wrote malformed would otherwise fail every later request of the session
+    (FINDINGS 2.3). Codex already answered such a call with "failed to parse
+    function arguments"; the student sees its raw text under one key.
+    """
+    if isinstance(raw, str):
+        try:
+            if isinstance(json.loads(raw), dict):
+                return raw
+        except ValueError:
+            pass
+    elif raw is None:
+        return "{}"
+    return json.dumps({"invalid_arguments": raw if isinstance(raw, str) else json.dumps(raw)})
+
+
+def student_input(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Codex's input items reshaped for Qwen3-Coder under vLLM 0.20.
+
+    - The leading developer (and system) messages, Codex's instructions, become
+      one system message. Qwen3-Coder's template only takes messages[0] as the
+      system prompt if its role is "system"; otherwise it writes its own ("You
+      are Qwen, ...") and renders "<|im_start|>developer" turns, a role the model
+      was not trained on (FINDINGS 2.1). Later developer messages become system.
+    - An assistant message and the function calls after it become one chat-format
+      assistant message with ``tool_calls`` (vLLM passes such dicts through
+      unchanged): one assistant turn, text then ``<tool_call>``, as Qwen3-Coder
+      generated it, instead of a separate (possibly empty) text turn
+      (FINDINGS 2.2). Assistant messages left with no text and no calls are dropped.
+    - Arguments are made parseable (``_tool_arguments``); reasoning items are
+      dropped (vLLM rejects encrypted reasoning; the student has none).
+    Codex's own items are not modified.
+    """
+    out: List[Dict[str, Any]] = []
+    i = 0
+    system_texts = []
+    while (i < len(items) and items[i].get("type", "message") == "message"
+           and items[i].get("role") in ("developer", "system")):
+        system_texts.append(_parts_text(items[i].get("content")))
+        i += 1
+    if system_texts:
+        out.append({"type": "message", "role": "system",
+                    "content": "\n\n".join(t for t in system_texts if t)})
+    turn: Optional[Dict[str, Any]] = None  # the assistant turn being built
+    for item in items[i:]:
+        item_type = item.get("type", "message")
+        if item_type == "reasoning":
+            continue
+        if item_type == "message" and item.get("role") == "assistant":
+            turn = {"role": "assistant", "content": _parts_text(item.get("content"))}
+            out.append(turn)
+            continue
+        if item_type == "function_call":
+            call = {"id": item.get("call_id"), "type": "function",
+                    "function": {"name": item.get("name"), "arguments": _tool_arguments(item.get("arguments"))}}
+            if turn is None:
+                turn = {"role": "assistant", "content": ""}
+                out.append(turn)
+            turn.setdefault("tool_calls", []).append(call)
+            continue
+        turn = None
+        if item_type == "message" and item.get("role") == "developer":
+            item = dict(item, role="system")
+        out.append(copy.deepcopy(item))
+    return [m for m in out
+            if not ("type" not in m and m.get("role") == "assistant"
+                    and not m.get("content") and not m.get("tool_calls"))]
+
+
 def prepare_body(body: Dict[str, Any], items: List[Dict[str, Any]], model: str) -> Dict[str, Any]:
     out = dict(body)
-    out["input"] = items
+    out["input"] = student_input(items)
     out["model"] = model
     out["tools"] = filter_tools(body.get("tools"))
     out["parallel_tool_calls"] = False
@@ -157,6 +233,8 @@ class CodexStepper:
         self.output_tokens = 0
         self.failed_requests = 0
         self.disallowed_calls = 0
+        self.extra_calls_dropped = 0   # tool calls after the first in a response (codex_stream)
+        self.messages_filled = 0       # empty message items given their streamed text
         self.advice_lost = 0
 
     # ------------------------------------------------------------ proxy side
@@ -234,6 +312,15 @@ class CodexStepper:
             for item in response.get("output") or []:
                 if item.get("type") == "function_call" and item.get("name") not in ALLOWED_TOOLS:
                     self.disallowed_calls += 1
+
+    def record_stream_fixes(self, dropped_calls: int, filled_messages: int) -> None:
+        """What the proxy's StreamFixer changed in one response."""
+        with self.cond:
+            self.extra_calls_dropped += dropped_calls
+            self.messages_filled += filled_messages
+            if dropped_calls or filled_messages:
+                self.log({"type": "stream_fix", "request": self.n_requests,
+                          "dropped_calls": dropped_calls, "filled_messages": filled_messages})
 
     def finish(self, reason: str, error: Optional[str] = None) -> None:
         """Codex has exited (or the session is being torn down)."""
@@ -343,6 +430,8 @@ class CodexStepper:
                 "output_tokens": self.output_tokens,
                 "failed_requests": self.failed_requests,
                 "disallowed_calls": self.disallowed_calls,
+                "extra_calls_dropped": self.extra_calls_dropped,
+                "messages_filled": self.messages_filled,
             }
 
 

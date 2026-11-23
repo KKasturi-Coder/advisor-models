@@ -63,6 +63,7 @@ from .codex_proxy import (
     history_to_messages,
 )
 from .codex_session import CodexStepper, codex_config
+from .codex_stream import StreamFixer
 from .features import diff_hash
 from .images import resolve_image_name
 
@@ -225,13 +226,22 @@ def make_proxy_handler(stepper: CodexStepper, student_url: str):
             content_type = resp.headers.get("Content-Type", "text/event-stream")
             if not started[0]:
                 self._start_stream(resp.status_code, content_type)
+            # vLLM's event stream is fixed on the way to Codex (codex_stream.py):
+            # text before a tool call filled in, calls after the first dropped.
+            fixer = StreamFixer() if "text/event-stream" in content_type else None
             chunks, client_open = [], True
             for chunk in resp.iter_content(chunk_size=None):
                 if not chunk:
                     continue
                 chunks.append(chunk)
-                if client_open:
-                    client_open = self._chunk(chunk)
+                data = fixer.feed(chunk) if fixer else chunk
+                if client_open and data:
+                    client_open = self._chunk(data)
+            if fixer:
+                data = fixer.finish()
+                if client_open and data:
+                    client_open = self._chunk(data)
+                stepper.record_stream_fixes(fixer.dropped_calls, fixer.filled_messages)
             self._end()
             text = b"".join(chunks).decode("utf-8", errors="replace")
             if "text/event-stream" in content_type:

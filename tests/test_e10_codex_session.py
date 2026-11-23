@@ -211,8 +211,10 @@ class AdviceTest(unittest.TestCase):
                 continue
             self.assertEqual(advice_count(out, "ADV-ONE"), 1, f"request {n}")
             self.assertEqual(advice_count(out, "ADV-TWO"), 1 if n >= 6 else 0, f"request {n}")
-            # always on the task message, never moved
-            self.assertIn("ADV-ONE", json.dumps(out["input"][3]))
+            # always on the task message, never moved (input[2] once Codex's two
+            # developer messages are merged into one system message)
+            self.assertEqual(out["input"][2]["content"][0]["text"], "fix add")
+            self.assertIn("ADV-ONE", json.dumps(out["input"][2]))
 
     def test_codex_bodies_are_not_modified(self):
         bodies = session_bodies()
@@ -396,6 +398,97 @@ class ToolCheckTest(unittest.TestCase):
         self.assertEqual((s["disallowed_calls"], s["output_tokens"], s["responses_ok"], s["failed_requests"]),
                          (2, 7, 1, 1))
         self.assertIn("model request failed", st.exit_error(0, [], False))
+
+
+class StudentInputTest(unittest.TestCase):
+    """prepare_body's reshaping for Qwen3-Coder under vLLM 0.20
+    (~/e10-cx-work/vllm-check/FINDINGS.md, section 2)."""
+
+    def test_developer_messages_become_one_system_message(self):
+        body = read_jsonl("request_codex_config.jsonl")[0]
+        self.assertEqual([i.get("role") for i in body["input"]], ["developer", "developer", "user", "user"])
+        out = cs.prepare_body(body, body["input"], "student")["input"]
+        self.assertEqual([i.get("role") for i in out], ["system", "user", "user"])
+        system = out[0]["content"]
+        self.assertIsInstance(system, str)
+        self.assertTrue(system.startswith(body["input"][0]["content"][0]["text"]))
+        self.assertIn(body["input"][1]["content"][0]["text"], system)
+        self.assertEqual(out[1:], body["input"][2:])
+
+    def test_later_developer_message_becomes_system(self):
+        items = [{"type": "message", "role": "developer", "content": "D"},
+                 {"type": "message", "role": "user", "content": "task"},
+                 {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "later"}]}]
+        out = cs.student_input(items)
+        self.assertEqual([i["role"] for i in out], ["system", "user", "system"])
+        self.assertEqual(out[0]["content"], "D")
+        self.assertEqual(out[2]["content"], [{"type": "input_text", "text": "later"}])
+
+    def test_calls_become_assistant_tool_calls(self):
+        body = session_bodies()[-1]
+        out = cs.student_input(body["input"])
+        turns = [i for i in out if i.get("role") == "assistant"]
+        calls = [i for i in body["input"] if i["type"] == "function_call"]
+        self.assertEqual(len(turns), len(calls))
+        for turn, call in zip(turns, calls):
+            self.assertEqual(turn["content"], "")
+            self.assertEqual(turn["tool_calls"], [{"id": call["call_id"], "type": "function",
+                                                   "function": {"name": "exec_command",
+                                                                "arguments": call["arguments"]}}])
+        outputs = [i for i in out if i.get("type") == "function_call_output"]
+        self.assertEqual([o["call_id"] for o in outputs], [c["call_id"] for c in calls])
+
+    def test_text_and_call_are_one_turn_and_empty_messages_drop(self):
+        call = {"type": "function_call", "name": "exec_command", "call_id": "c1", "arguments": '{"cmd": "ls"}'}
+        out_item = {"type": "function_call_output", "call_id": "c1", "output": "x"}
+        text = {"type": "message", "role": "assistant", "status": "completed",
+                "content": [{"type": "output_text", "text": "Let me look."}]}
+        empty = {"type": "message", "role": "assistant", "status": "completed", "content": []}
+        user = {"type": "message", "role": "user", "content": "task"}
+        self.assertEqual(cs.student_input([user, text, call, out_item])[1],
+                         {"role": "assistant", "content": "Let me look.",
+                          "tool_calls": [{"id": "c1", "type": "function",
+                                          "function": {"name": "exec_command", "arguments": '{"cmd": "ls"}'}}]})
+        out = cs.student_input([user, empty, call, out_item])
+        self.assertEqual(len(out), 3)
+        self.assertEqual(out[1]["content"], "")
+        self.assertEqual(len(out[1]["tool_calls"]), 1)
+        # a final answer with no call stays a plain assistant turn; an empty one goes
+        self.assertEqual(cs.student_input([user, text])[1], {"role": "assistant", "content": "Let me look."})
+        self.assertEqual(cs.student_input([user, empty]), [user])
+
+    def test_malformed_arguments_made_parseable(self):
+        for raw in ('{"cmd": "ls"', "not json", "[1, 2]", "", None):
+            items = [{"type": "function_call", "name": "exec_command", "call_id": "c", "arguments": raw}]
+            args = cs.student_input(items)[0]["tool_calls"][0]["function"]["arguments"]
+            parsed = json.loads(args)
+            self.assertIsInstance(parsed, dict, raw)
+            if raw not in (None,):
+                self.assertEqual(parsed, {"invalid_arguments": raw}, raw)
+        self.assertEqual(cs._tool_arguments(None), "{}")
+        self.assertEqual(cs._tool_arguments('{"cmd": "ls"}'), '{"cmd": "ls"}')
+
+    def test_reasoning_items_dropped(self):
+        items = [{"type": "message", "role": "user", "content": "t"},
+                 {"type": "reasoning", "id": "r", "summary": [], "encrypted_content": "xx"},
+                 {"type": "function_call", "name": "exec_command", "call_id": "c", "arguments": "{}"}]
+        out = cs.student_input(items)
+        self.assertEqual([i.get("type", i.get("role")) for i in out], ["message", "assistant"])
+
+    def test_codex_items_not_modified(self):
+        body = session_bodies()[-1]
+        pristine = copy.deepcopy(body)
+        cs.prepare_body(body, body["input"], "student")
+        self.assertEqual(body, pristine)
+
+    def test_advice_survives_reshaping(self):
+        body = session_bodies()[5]
+        items, _ = cs.apply_advice(body["input"], [("message@3", format_advice("A1")),
+                                                    ("function_call_output:call_04", format_advice("A2"))])
+        out = cs.prepare_body(body, items, "student")["input"]
+        self.assertEqual(json.dumps(out).count("advisor specializing"), 2)
+        self.assertTrue(out[2]["content"][-1]["text"].endswith(format_advice("A1")))
+        self.assertTrue(out[-1]["output"].endswith(format_advice("A2")))
 
 
 class ExitErrorTest(unittest.TestCase):

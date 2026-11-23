@@ -9,12 +9,17 @@ Sources, made by ~/e10-cx-work/stub (see FINDINGS.md there):
                            a passing pytest, a command still running at its
                            yield time, git diff
 
+Also vllm_stream_<case>.sse: vLLM 0.20's Responses event streams for sample
+Qwen3-Coder generations, recorded by ~/e10-cx-work/vllm-check/drive_stream.py
+(vLLM's real streaming code and qwen3_coder parser, fake engine outputs, CPU),
+copied verbatim.
+
 Each fixture line is one request body as Codex sent it, minus per-run ids
 (client_metadata, prompt_cache_key) and with the long developer prompts cut
 to their first 200 characters. Tool lists and the items after them are kept
 exactly.
 
-Run: python3 tests/fixtures/make_codex_fixtures.py [stub_dir]
+Run: python3 tests/fixtures/make_codex_fixtures.py [stub_dir] [vllm_streams_dir]
 """
 
 import json
@@ -23,6 +28,8 @@ import sys
 from pathlib import Path
 
 STUB = Path(sys.argv[1] if len(sys.argv) > 1 else Path.home() / "e10-cx-work" / "stub")
+VLLM_STREAMS = Path(sys.argv[2] if len(sys.argv) > 2 else Path.home() / "e10-cx-work" / "vllm-check" / "streams")
+STREAM_CASES = ("single", "text_then_call", "two_calls", "malformed", "no_call")
 OUT = Path(__file__).resolve().parent / "codex"
 TMP = re.compile(r"/tmp/tmp\.[A-Za-z0-9]+")
 
@@ -52,6 +59,10 @@ def main():
             for body in bodies:
                 f.write(json.dumps(body, sort_keys=True) + "\n")
         print(f"{dst}: {len(bodies)} requests")
+    for case in STREAM_CASES:
+        data = (VLLM_STREAMS / f"{case}.sse").read_bytes()
+        (OUT / f"vllm_stream_{case}.sse").write_bytes(data)
+        print(f"vllm_stream_{case}.sse: {data.count(b'event: ')} events")
 
 
 if __name__ == "__main__":
