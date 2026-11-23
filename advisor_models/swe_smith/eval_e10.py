@@ -1,4 +1,4 @@
-"""E10 eval passes for the untrained arms A and U (spec §3, §4, §6).
+"""E10 eval passes for arms A and U, U's memory check, and trained exports (spec §3, §4, §6).
 
   A  ``alone``      the student alone: one agent session per issue, no advice
   U  ``untrained``  the student with the untrained Qwen2.5-7B-Instruct advisor
@@ -6,6 +6,31 @@
 ``alonecodex`` and ``untrainedcodex`` are the same two protocols with the Codex
 student (codex_agent_server.py); each arm refuses an agent server of the other
 harness (its /health ``harness`` field).
+
+Two more modes, each with a mini and a Codex arm:
+
+  GU memory check ``gusmokeuntrained``, ``gusmokeuntrainedcodex`` (draft A5, GU):
+     ONE U session on ONE training issue (the train file's first row, or
+     ``--issue_id``), pass 1 only, run id
+     ``exp-10_arm-gusmokeuntrained[codex]_split-tenacitytrain_seed-0``. It only
+     measures memory; its result is not recorded.
+  trained   ``grpolora``, ``grpoloracodex`` (draft A6, step 4): the U protocol
+     with the trained advisor instead of the untrained one, three passes over
+     the 49 test issues. ``--export`` is the trainer's export dir,
+     ``<trainer.export_path>/global_step_<N>/policy``. With LoRA, upstream
+     SkyRL's ``save_hf_model`` calls ``PeftModel.save_pretrained`` there, so it
+     holds the adapter (``adapter_model.safetensors``, ``adapter_config.json``)
+     plus the base ``config.json`` and tokenizer, not a merged model. Serve it
+     as a LoRA module on the base model:
+
+         vllm serve Qwen/Qwen2.5-7B-Instruct --enable-lora --max-lora-rank 32 \\
+             --lora-modules advisor=<export dir> --port 8101
+
+     The runner checks that the served ``advisor`` is that adapter (its
+     ``root`` ends in the export's ``<run>/global_step_<N>/policy``) on a
+     ``Qwen/Qwen2.5-7B-Instruct`` base, and records the adapter's sha256 in the
+     manifest. A merged export (weights, no adapter_config.json) is accepted
+     too, served directly with the export dir as the model.
 
 One invocation is one pass of one arm over the 49 test issues, with its own run
 id (spec §3): ``exp-10_arm-<arm>_split-tenacityval_seed-0``, then ``_run-2`` and
@@ -54,6 +79,7 @@ Usage (on the Spark, agent and eval servers up as for G1):
 
 import argparse
 import gzip
+import re
 import hashlib
 import json
 import os
@@ -64,7 +90,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 import requests
 
@@ -77,19 +103,39 @@ SCHEMA_VERSION = 1
 # authorize A or U. Add an entry only in the commit that records the amendment.
 AUTHORIZED: Dict[str, str] = {}
 
-ARMS = ("alone", "untrained", "alonecodex", "untrainedcodex")
-# Arm -> (protocol, harness). The codex arms run the same A and U protocols with
-# the Codex student (codex_agent_server.py); the runner checks the agent server's
-# /health so an arm never runs against the other harness's server.
-PROTOCOL = {
-    "alone": ("alone", "mini"),
-    "untrained": ("untrained", "mini"),
-    "alonecodex": ("alone", "codex"),
-    "untrainedcodex": ("untrained", "codex"),
+
+class ArmSpec(NamedTuple):
+    protocol: str            # "alone" (no advice), "untrained" or "trained" (advice every 5 steps)
+    harness: str             # agent server harness: "mini" or "codex"
+    split: str               # key of SPLITS
+    passes: Tuple[int, ...]
+
+
+# Split -> (data file under data/swe_smith, issues a pass runs).
+SPLITS = {
+    "tenacityval": ("validation_jd__tenacity.json", 49),
+    "tenacitytrain": ("train_jd__tenacity.json", 1),   # GU only: one training issue
 }
 PASSES = (1, 2, 3)
-N_TEST_ISSUES = 49
+# The codex arms run the same protocols with the Codex student
+# (codex_agent_server.py); the runner checks the agent server's /health so an
+# arm never runs against the other harness's server.
+ARM_SPEC = {
+    "alone": ArmSpec("alone", "mini", "tenacityval", PASSES),
+    "untrained": ArmSpec("untrained", "mini", "tenacityval", PASSES),
+    "alonecodex": ArmSpec("alone", "codex", "tenacityval", PASSES),
+    "untrainedcodex": ArmSpec("untrained", "codex", "tenacityval", PASSES),
+    "gusmokeuntrained": ArmSpec("untrained", "mini", "tenacitytrain", (1,)),
+    "gusmokeuntrainedcodex": ArmSpec("untrained", "codex", "tenacitytrain", (1,)),
+    "grpolora": ArmSpec("trained", "mini", "tenacityval", PASSES),
+    "grpoloracodex": ArmSpec("trained", "codex", "tenacityval", PASSES),
+}
+ARMS = tuple(ARM_SPEC)
+# Arm -> (protocol, harness), as before the arm table.
+PROTOCOL = {arm: (spec.protocol, spec.harness) for arm, spec in ARM_SPEC.items()}
+N_TEST_ISSUES = SPLITS["tenacityval"][1]
 UNTRAINED_ADVISOR = "Qwen/Qwen2.5-7B-Instruct"
+GU_PURPOSE = "memory check (GU): one U session on one training issue; its result is not recorded"
 
 # E7's eval protocol (eval_advisor.py, eval_swe_smith.py, env.py).
 EVAL_SAMPLING = {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "max_tokens": 1024}
@@ -108,9 +154,10 @@ class E10EvalError(RuntimeError):
 def run_id(arm: str, pass_index: int) -> str:
     if arm not in ARMS:
         raise E10EvalError(f"arm must be one of {ARMS}, got {arm!r}")
-    if pass_index not in PASSES:
-        raise E10EvalError(f"pass must be one of {PASSES}, got {pass_index!r}")
-    base = f"exp-10_arm-{arm}_split-tenacityval_seed-0"
+    spec = ARM_SPEC[arm]
+    if pass_index not in spec.passes:
+        raise E10EvalError(f"arm {arm} has passes {spec.passes}, got {pass_index!r}")
+    base = f"exp-10_arm-{arm}_split-{spec.split}_seed-0"
     return base if pass_index == 1 else f"{base}_run-{pass_index}"
 
 
@@ -388,7 +435,8 @@ def server_info(base_url: str) -> Dict[str, Any]:
     info: Dict[str, Any] = {"url": base}
     models = requests.get(f"{base}/models", timeout=10)
     models.raise_for_status()
-    info["models"] = [{"id": m.get("id"), "root": m.get("root"), "max_model_len": m.get("max_model_len")}
+    info["models"] = [{"id": m.get("id"), "root": m.get("root"), "parent": m.get("parent"),
+                       "max_model_len": m.get("max_model_len")}
                       for m in models.json().get("data", [])]
     root = base[:-3] if base.endswith("/v1") else base
     try:
@@ -401,6 +449,81 @@ def server_info(base_url: str) -> Dict[str, Any]:
 
 def sha256(path: str) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def select_issues(arm: str, issues: List[Dict[str, Any]], issue_id: Optional[str]) -> List[Dict[str, Any]]:
+    """The issues one pass of ``arm`` runs: every test issue, or GU's one training issue."""
+    if ARM_SPEC[arm].split != "tenacitytrain":
+        if issue_id:
+            raise E10EvalError(f"--issue_id is for the GU arms only; arm {arm} runs every test issue")
+        return issues
+    if not issue_id:
+        return issues[:1]
+    chosen = [i for i in issues if i["instance"]["instance_id"] == issue_id]
+    if not chosen:
+        raise E10EvalError(f"{issue_id} is not in the training split")
+    return chosen[:1]
+
+
+def export_info(export_dir: str) -> Dict[str, Any]:
+    """What a trainer export dir holds: a LoRA adapter (upstream SkyRL with LoRA) or a merged model."""
+    d = Path(export_dir).expanduser()
+    if not d.is_dir():
+        raise E10EvalError(f"export {d} is not a directory")
+    step = re.search(r"global_step_(\d+)", str(d))
+    info: Dict[str, Any] = {"dir": str(d.resolve()), "global_step": int(step.group(1)) if step else None}
+    if (d / "adapter_config.json").exists():
+        weights = sorted(p.name for p in d.glob("adapter_model.*"))
+        if not weights:
+            raise E10EvalError(f"export {d} has adapter_config.json but no adapter_model.*")
+        cfg = json.loads((d / "adapter_config.json").read_text())
+        info.update(format="lora_adapter", base_model=cfg.get("base_model_name_or_path"),
+                    lora_rank=cfg.get("r"), lora_alpha=cfg.get("lora_alpha"),
+                    files={n: sha256(str(d / n)) for n in ["adapter_config.json", *weights]})
+    elif (d / "config.json").exists() and list(d.glob("*.safetensors")):
+        weights = sorted(p.name for p in d.glob("*.safetensors"))
+        info.update(format="merged", base_model=None,
+                    files={n: sha256(str(d / n)) for n in ["config.json", *weights]})
+    else:
+        raise E10EvalError(f"export {d} holds neither a LoRA adapter nor a merged model")
+    return info
+
+
+def _same_export(served_root: Optional[str], export_dir: str) -> bool:
+    """The served root is the export: the same path, or (served from a container
+    with another mount) the same last three parts, <run>/global_step_<N>/policy."""
+    if not served_root:
+        return False
+    a, b = Path(served_root), Path(export_dir)
+    if os.path.realpath(a) == os.path.realpath(b):
+        return True
+    return len(b.parts) >= 3 and a.parts[-3:] == b.parts[-3:]
+
+
+def check_advisor(arm: str, models: List[Dict[str, Any]], advisor_model: str,
+                  export: Optional[Dict[str, Any]]) -> List[str]:
+    """Problems with the advisor server's /v1/models for this arm (empty: it serves the right advisor)."""
+    served = {m["id"]: m for m in models}
+    if advisor_model not in served:
+        return [f"advisor server serves {sorted(served)}, not {advisor_model!r}"]
+    m = served[advisor_model]
+    if ARM_SPEC[arm].protocol == "untrained":
+        if m.get("root") not in (UNTRAINED_ADVISOR, None):
+            return [f"advisor {advisor_model!r} is {m['root']}, not {UNTRAINED_ADVISOR}"]
+        return []
+    if export is None:
+        return [f"arm {arm} needs --export, the trained export to evaluate"]
+    problems = []
+    if not _same_export(m.get("root"), export["dir"]):
+        problems.append(f"advisor {advisor_model!r} is {m.get('root')}, not the export {export['dir']}")
+    if export["format"] == "lora_adapter":
+        if export["base_model"] != UNTRAINED_ADVISOR:
+            problems.append(f"the adapter's base model is {export['base_model']}, not {UNTRAINED_ADVISOR}")
+        parent = served.get(m.get("parent") or "")
+        if parent is None or parent.get("root") not in (UNTRAINED_ADVISOR, None):
+            problems.append(f"advisor {advisor_model!r} is not a LoRA module on {UNTRAINED_ADVISOR} "
+                            f"(parent {m.get('parent')!r})")
+    return problems
 
 
 def run_pass(
@@ -482,10 +605,14 @@ REQUIRED_ENV = ("AGENT_SERVER_URL", "EVAL_SERVER_URL", "SWESMITH_IMAGE_OVERRIDE"
 
 def main(argv: Optional[List[str]] = None) -> int:
     repo_root = Path(__file__).resolve().parents[2]
-    p = argparse.ArgumentParser(description="E10 eval pass for arm A (alone) or U (untrained)")
+    p = argparse.ArgumentParser(description="E10 eval pass: A, U, U's memory check (GU) or a trained export")
     p.add_argument("--arm", required=True, choices=ARMS)
     p.add_argument("--pass", dest="pass_index", type=int, required=True, choices=PASSES)
-    p.add_argument("--data_file", default=str(repo_root / "data/swe_smith/validation_jd__tenacity.json"))
+    p.add_argument("--data_file", default=None,
+                   help="default: the arm's split under data/swe_smith (validation, or train for GU)")
+    p.add_argument("--issue_id", default=None, help="GU only: the training issue (default: the first row)")
+    p.add_argument("--export", default=None,
+                   help="trained arms only: <trainer.export_path>/global_step_<N>/policy")
     p.add_argument("--out_root", default=os.path.expanduser("~/e10-work/evals"))
     p.add_argument("--agent_model", default=os.environ.get("AGENT_MODEL", "hosted_vllm/student"))
     p.add_argument("--student_url", default=os.environ.get("HOSTED_VLLM_API_BASE", "http://localhost:8100/v1"))
@@ -497,6 +624,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                    help="check servers and data and print the plan; run no issue")
     args = p.parse_args(argv)
 
+    spec = ARM_SPEC[args.arm]
+    if args.pass_index not in spec.passes:
+        print(f"E10 STOP: arm {args.arm} has passes {spec.passes} only", file=sys.stderr)
+        return 1
+    if args.export and spec.protocol != "trained":
+        print(f"E10 STOP: --export is for the trained arms; {args.arm} is {spec.protocol}", file=sys.stderr)
+        return 1
     run = run_id(args.arm, args.pass_index)
     run_dir = Path(args.out_root) / run
     problems = []
@@ -504,9 +638,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     missing = [k for k in REQUIRED_ENV if not os.environ.get(k)]
     if missing:
         problems.append(f"environment not set: {', '.join(missing)}")
-    issues = load_issues(args.data_file)
-    if len(issues) != N_TEST_ISSUES:
-        problems.append(f"{args.data_file} has {len(issues)} issues, the test split has {N_TEST_ISSUES}")
+    data_name, n_issues = SPLITS[spec.split]
+    if args.data_file is None:
+        args.data_file = str(repo_root / "data/swe_smith" / data_name)
+    try:
+        issues = select_issues(args.arm, load_issues(args.data_file), args.issue_id)
+    except E10EvalError as e:
+        print(f"E10 STOP: {e}", file=sys.stderr)
+        return 1
+    if len(issues) != n_issues:
+        problems.append(f"{args.data_file} gives {len(issues)} issues, the {spec.split} pass runs {n_issues}")
+    export = None
+    if spec.protocol == "trained":
+        if not args.export:
+            problems.append(f"arm {args.arm} needs --export, the trained export to evaluate")
+        else:
+            try:
+                export = export_info(args.export)
+            except E10EvalError as e:
+                problems.append(str(e))
     if run_dir.exists():
         problems.append(f"{run_dir} exists; a pass is never overwritten")
     code = code_state(repo_root)
@@ -518,7 +668,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         servers["student"] = server_info(args.student_url)
     except Exception as e:
         problems.append(f"student server at {args.student_url}: {e}")
-    harness = PROTOCOL[args.arm][1]
+    harness = spec.harness
     agent_url = os.environ.get("AGENT_SERVER_URL")
     if agent_url:
         try:
@@ -529,15 +679,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         except Exception as e:
             problems.append(f"agent server at {agent_url}: {e}")
     advisor = None
-    if PROTOCOL[args.arm][0] == "untrained":
+    if spec.protocol != "alone":
         try:
             servers["advisor"] = server_info(args.advisor_url)
-            served = {m["id"]: m for m in servers["advisor"]["models"]}
-            if args.advisor_model not in served:
-                problems.append(f"advisor server serves {sorted(served)}, not {args.advisor_model!r}")
-            elif served[args.advisor_model].get("root") not in (UNTRAINED_ADVISOR, None):
-                problems.append(f"advisor {args.advisor_model!r} is {served[args.advisor_model]['root']}, "
-                                f"not {UNTRAINED_ADVISOR}")
+            if spec.protocol == "untrained" or export is not None:
+                problems += check_advisor(args.arm, servers["advisor"]["models"], args.advisor_model, export)
         except Exception as e:
             problems.append(f"advisor server at {args.advisor_url}: {e}")
         advisor = AdvisorClient(args.advisor_url, args.advisor_model)
@@ -545,14 +691,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     manifest = {
         **code,
         "authorized_by": AUTHORIZED.get(args.arm),
-        "split": "tenacityval",
+        "split": spec.split,
         "harness": harness,
         "data_file": os.path.relpath(args.data_file, repo_root),
         "data_sha256": sha256(args.data_file),
         "n_issues": len(issues),
+        **({"purpose": GU_PURPOSE, "issue_id": issues[0]["instance"]["instance_id"] if issues else None}
+           if spec.split == "tenacitytrain" else {}),
         "agent_model": args.agent_model,
-        "advisor": None if PROTOCOL[args.arm][0] == "alone" else {"model": UNTRAINED_ADVISOR,
-                                                     "served_name": args.advisor_model},
+        "advisor": (None if spec.protocol == "alone"
+                    else {"model": UNTRAINED_ADVISOR, "served_name": args.advisor_model}
+                    if spec.protocol == "untrained"
+                    else {"model": "trained export", "base_model": UNTRAINED_ADVISOR,
+                          "served_name": args.advisor_model, "export": export}),
         "protocol": {"eval_sampling": EVAL_SAMPLING, "steps_per_advice": STEPS_PER_ADVICE,
                      "student_max_steps": STUDENT_MAX_STEPS,
                      "advisor_observation_chars": ADVISOR_OBSERVATION_CHARS},
@@ -568,7 +719,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.check:
         return 1 if problems else 0
     if args.arm not in AUTHORIZED:
-        print(f"E10 STOP: no amendment authorizes the {args.arm} eval passes yet (A4 excludes A and U). "
+        print(f"E10 STOP: no amendment authorizes the {args.arm} eval passes yet "
+              "(A4 excludes A and U; GU needs A5, trained exports A6). "
               "Add the arm to AUTHORIZED only in the commit that records the amendment.", file=sys.stderr)
         return 1
     if problems:

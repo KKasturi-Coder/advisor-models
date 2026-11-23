@@ -82,12 +82,29 @@ class RunIdTest(unittest.TestCase):
         self.assertEqual(eval_e10.run_id("untrained", 3),
                          "exp-10_arm-untrained_split-tenacityval_seed-0_run-3")
         with self.assertRaises(eval_e10.E10EvalError):
-            eval_e10.run_id("grpolora", 1)
+            eval_e10.run_id("grpo", 1)
         with self.assertRaises(eval_e10.E10EvalError):
             eval_e10.run_id("alone", 4)
 
     def test_nothing_authorized_yet(self):
         self.assertEqual(eval_e10.AUTHORIZED, {})
+
+    def test_new_mode_run_ids(self):
+        self.assertEqual(eval_e10.run_id("gusmokeuntrained", 1),
+                         "exp-10_arm-gusmokeuntrained_split-tenacitytrain_seed-0")
+        self.assertEqual(eval_e10.run_id("gusmokeuntrainedcodex", 1),
+                         "exp-10_arm-gusmokeuntrainedcodex_split-tenacitytrain_seed-0")
+        self.assertEqual(eval_e10.run_id("grpolora", 1), "exp-10_arm-grpolora_split-tenacityval_seed-0")
+        self.assertEqual(eval_e10.run_id("grpoloracodex", 3),
+                         "exp-10_arm-grpoloracodex_split-tenacityval_seed-0_run-3")
+        for arm in ("gusmokeuntrained", "gusmokeuntrainedcodex"):
+            with self.assertRaises(eval_e10.E10EvalError):
+                eval_e10.run_id(arm, 2)
+
+    def test_arm_table(self):
+        self.assertEqual(eval_e10.PROTOCOL["grpoloracodex"], ("trained", "codex"))
+        self.assertEqual(eval_e10.PROTOCOL["gusmokeuntrained"], ("untrained", "mini"))
+        self.assertEqual(eval_e10.PROTOCOL["alonecodex"], ("alone", "codex"))
 
 
 class AloneTest(unittest.TestCase):
@@ -251,6 +268,176 @@ class RunPassTest(unittest.TestCase):
                                   FakeAdvisor([]), score, "m", {})
 
 
+class GUTest(unittest.TestCase):
+    TRAIN = str(ROOT / "data/swe_smith/train_jd__tenacity.json")
+
+    def test_one_training_issue(self):
+        issues = eval_e10.load_issues(self.TRAIN)
+        self.assertGreater(len(issues), 1)
+        self.assertEqual(eval_e10.select_issues("gusmokeuntrained", issues, None), issues[:1])
+        last = issues[-1]["instance"]["instance_id"]
+        self.assertEqual(eval_e10.select_issues("gusmokeuntrainedcodex", issues, last), issues[-1:])
+        with self.assertRaises(eval_e10.E10EvalError):
+            eval_e10.select_issues("gusmokeuntrained", issues, "nope")
+
+    def test_issue_id_only_for_gu(self):
+        issues = [issue("a"), issue("b")]
+        self.assertEqual(eval_e10.select_issues("untrained", issues, None), issues)
+        with self.assertRaises(eval_e10.E10EvalError):
+            eval_e10.select_issues("untrained", issues, "a")
+
+    def test_main_reads_train_split_and_marks_manifest(self):
+        captured = {}
+
+        def fake_run_pass(arm, pass_index, issues, run_dir, *a, **kw):
+            captured.update(arm=arm, issues=issues, manifest=a[4])
+            return {}
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(eval_e10, "server_info", return_value={"models": [
+                    {"id": "advisor", "root": eval_e10.UNTRAINED_ADVISOR}]}), \
+                mock.patch.object(eval_e10, "code_state", return_value={"code_sha": "x", "code_dirty": False}), \
+                mock.patch.object(eval_e10, "AUTHORIZED", {"gusmokeuntrained": "TEST"}), \
+                mock.patch.object(eval_e10, "run_pass", side_effect=fake_run_pass), \
+                mock.patch.object(eval_e10.requests, "get") as get, \
+                mock.patch.dict("sys.modules", {"advisor_models.swe_smith.config": mock.Mock(),
+                                                "advisor_models.swe_smith.remote_agent_client": mock.Mock()}), \
+                mock.patch.dict("os.environ", {k: "set" for k in eval_e10.REQUIRED_ENV}):
+            get.return_value.json.return_value = {"harness": "mini"}
+            code = eval_e10.main(["--arm", "gusmokeuntrained", "--pass", "1", "--out_root", tmp])
+        self.assertEqual(code, 0)
+        first = eval_e10.load_issues(self.TRAIN)[0]["instance"]["instance_id"]
+        self.assertEqual([i["instance"]["instance_id"] for i in captured["issues"]], [first])
+        m = captured["manifest"]
+        self.assertEqual(m["split"], "tenacitytrain")
+        self.assertEqual(m["issue_id"], first)
+        self.assertEqual(m["purpose"], eval_e10.GU_PURPOSE)
+        self.assertEqual(m["data_file"], "data/swe_smith/train_jd__tenacity.json")
+
+    def test_main_refuses_pass_2(self):
+        with mock.patch.object(eval_e10, "run_pass") as run_pass:
+            self.assertEqual(eval_e10.main(["--arm", "gusmokeuntrained", "--pass", "2", "--check"]), 1)
+        run_pass.assert_not_called()
+
+
+def write_adapter(d, base="Qwen/Qwen2.5-7B-Instruct"):
+    d.mkdir(parents=True)
+    (d / "adapter_config.json").write_text(json.dumps({"base_model_name_or_path": base, "r": 32,
+                                                       "lora_alpha": 32}))
+    (d / "adapter_model.safetensors").write_bytes(b"lora")
+    (d / "config.json").write_text("{}")   # upstream SkyRL also saves the base config
+    return d
+
+
+class TrainedExportTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def lora_models(self, root, parent="base", base_root="Qwen/Qwen2.5-7B-Instruct"):
+        return [{"id": "base", "root": base_root, "parent": None},
+                {"id": "advisor", "root": root, "parent": parent}]
+
+    def test_adapter_export(self):
+        d = write_adapter(self.root / "exp-10_arm-grpolora_split-tenacitytrain_seed-0/global_step_295/policy")
+        info = eval_e10.export_info(str(d))
+        self.assertEqual(info["format"], "lora_adapter")
+        self.assertEqual(info["global_step"], 295)
+        self.assertEqual(info["base_model"], eval_e10.UNTRAINED_ADVISOR)
+        self.assertEqual(sorted(info["files"]), ["adapter_config.json", "adapter_model.safetensors"])
+        self.assertEqual(eval_e10.check_advisor("grpolora", self.lora_models(str(d)), "advisor", info), [])
+        # served from a container that mounts the exports elsewhere
+        moved = "/exports/exp-10_arm-grpolora_split-tenacitytrain_seed-0/global_step_295/policy"
+        self.assertEqual(eval_e10.check_advisor("grpoloracodex", self.lora_models(moved), "advisor", info), [])
+
+    def test_adapter_wrong_server(self):
+        d = write_adapter(self.root / "run/global_step_3/policy")
+        info = eval_e10.export_info(str(d))
+        other = str(self.root / "run/global_step_2/policy")
+        self.assertTrue(eval_e10.check_advisor("grpolora", self.lora_models(other), "advisor", info))
+        self.assertTrue(eval_e10.check_advisor("grpolora", self.lora_models(str(d), base_root="Qwen/Qwen3-8B"),
+                                               "advisor", info))
+        self.assertTrue(eval_e10.check_advisor("grpolora", self.lora_models(str(d), parent=None),
+                                               "advisor", info))
+        self.assertTrue(eval_e10.check_advisor("grpolora", self.lora_models(str(d)), "missing", info))
+        self.assertTrue(eval_e10.check_advisor("grpolora", self.lora_models(str(d)), "advisor", None))
+
+    def test_adapter_on_wrong_base(self):
+        d = write_adapter(self.root / "run/global_step_3/policy", base="Qwen/Qwen3-8B")
+        info = eval_e10.export_info(str(d))
+        self.assertTrue(eval_e10.check_advisor("grpolora", self.lora_models(str(d)), "advisor", info))
+
+    def test_merged_export(self):
+        d = self.root / "run/global_step_3/policy"
+        d.mkdir(parents=True)
+        (d / "config.json").write_text("{}")
+        (d / "model-00001-of-00001.safetensors").write_bytes(b"w")
+        info = eval_e10.export_info(str(d))
+        self.assertEqual(info["format"], "merged")
+        ok = [{"id": "advisor", "root": str(d)}]
+        self.assertEqual(eval_e10.check_advisor("grpolora", ok, "advisor", info), [])
+        bad = [{"id": "advisor", "root": eval_e10.UNTRAINED_ADVISOR}]
+        self.assertTrue(eval_e10.check_advisor("grpolora", bad, "advisor", info))
+
+    def test_not_an_export(self):
+        for make in (lambda d: None, lambda d: (d / "adapter_config.json").write_text("{}"),
+                     lambda d: (d / "config.json").write_text("{}")):
+            d = Path(tempfile.mkdtemp(dir=self.tmp.name))
+            make(d)
+            with self.assertRaises(eval_e10.E10EvalError):
+                eval_e10.export_info(str(d))
+        with self.assertRaises(eval_e10.E10EvalError):
+            eval_e10.export_info(str(self.root / "nonexistent"))
+
+    def test_untrained_check_unchanged(self):
+        ok = [{"id": "advisor", "root": eval_e10.UNTRAINED_ADVISOR}]
+        self.assertEqual(eval_e10.check_advisor("untrained", ok, "advisor", None), [])
+        self.assertTrue(eval_e10.check_advisor("untrainedcodex", [{"id": "advisor", "root": "x"}],
+                                               "advisor", None))
+
+    def test_main_needs_export_and_rejects_it_elsewhere(self):
+        env = {k: "set" for k in eval_e10.REQUIRED_ENV}
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(eval_e10, "server_info", return_value={"models": []}), \
+                mock.patch.object(eval_e10, "code_state", return_value={"code_sha": "x", "code_dirty": False}), \
+                mock.patch.object(eval_e10, "run_pass") as run_pass, \
+                mock.patch.dict("os.environ", env):
+            self.assertEqual(eval_e10.main(["--arm", "grpolora", "--pass", "1", "--check", "--out_root", tmp]), 1)
+            self.assertEqual(eval_e10.main(["--arm", "untrained", "--pass", "1", "--check",
+                                            "--export", tmp, "--out_root", tmp]), 1)
+        run_pass.assert_not_called()
+
+    def test_main_trained_manifest(self):
+        d = write_adapter(self.root / "run/global_step_7/policy")
+        captured = {}
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(eval_e10, "server_info", return_value={"models": self.lora_models(str(d))}), \
+                mock.patch.object(eval_e10, "code_state", return_value={"code_sha": "x", "code_dirty": False}), \
+                mock.patch.object(eval_e10, "AUTHORIZED", {"grpoloracodex": "TEST"}), \
+                mock.patch.object(eval_e10, "run_pass",
+                                  side_effect=lambda *a, **kw: captured.update(manifest=a[8]) or {}), \
+                mock.patch.object(eval_e10.requests, "get") as get, \
+                mock.patch.dict("sys.modules", {"advisor_models.swe_smith.config": mock.Mock(),
+                                                "advisor_models.swe_smith.remote_agent_client": mock.Mock()}), \
+                mock.patch.dict("os.environ", {k: "set" for k in eval_e10.REQUIRED_ENV}):
+            get.return_value.json.return_value = {"harness": "codex"}
+            code = eval_e10.main(["--arm", "grpoloracodex", "--pass", "2", "--export", str(d), "--out_root", tmp])
+        self.assertEqual(code, 0)
+        adv = captured["manifest"]["advisor"]
+        self.assertEqual(adv["export"]["global_step"], 7)
+        self.assertEqual(adv["export"]["format"], "lora_adapter")
+        self.assertEqual(captured["manifest"]["harness"], "codex")
+
+    def test_trained_protocol_gives_advice(self):
+        agent = FakeAgent([{"done": False, "steps_taken": 5}, {"done": True, "steps_taken": 3}])
+        row, turns = eval_e10.run_issue(issue(), "grpolora", agent, FakeAdvisor(["a1", "a2"]),
+                                        lambda *a: (1.0, "ok", "id"), "m")
+        self.assertEqual(len(turns), 2)
+
+
 class GuardTest(unittest.TestCase):
     def test_refuses_to_run_without_amendment(self):
         with tempfile.TemporaryDirectory() as tmp, \
@@ -261,6 +448,23 @@ class GuardTest(unittest.TestCase):
             code = eval_e10.main(["--arm", "alone", "--pass", "1", "--out_root", tmp])
         self.assertEqual(code, 1)
         run_pass.assert_not_called()
+
+    def test_new_arms_stop_without_amendment(self):
+        exports = tempfile.TemporaryDirectory()
+        self.addCleanup(exports.cleanup)
+        d = Path(exports.name)
+        write_adapter(d / "run/global_step_1/policy")
+        for argv in (["--arm", "gusmokeuntrained", "--pass", "1"],
+                     ["--arm", "gusmokeuntrainedcodex", "--pass", "1"],
+                     ["--arm", "grpolora", "--pass", "1", "--export", str(d / "run/global_step_1/policy")],
+                     ["--arm", "grpoloracodex", "--pass", "1", "--export", str(d / "run/global_step_1/policy")]):
+            with tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(eval_e10, "server_info", return_value={"models": []}), \
+                    mock.patch.object(eval_e10, "code_state", return_value={"code_sha": "x", "code_dirty": False}), \
+                    mock.patch.object(eval_e10, "run_pass") as run_pass, \
+                    mock.patch.dict("os.environ", {k: "set" for k in eval_e10.REQUIRED_ENV}):
+                self.assertEqual(eval_e10.main(argv + ["--out_root", tmp]), 1, argv)
+            run_pass.assert_not_called()
 
     def test_test_split_has_49_issues(self):
         self.assertEqual(len(eval_e10.load_issues(str(ROOT / "data/swe_smith/validation_jd__tenacity.json"))),
