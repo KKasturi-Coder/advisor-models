@@ -125,10 +125,14 @@ class ProxyTest(unittest.TestCase):
         conn, resp = self.post(body)  # headers come back while the request is held
         self.assertEqual(resp.status, 200)
         self.assertIn("text/event-stream", resp.getheader("Content-Type"))
-        first = resp.read1(65536).decode()
-        self.assertIn(": keepalive", first)
+        # Read until three keep-alives have come (not a fixed sleep: under load
+        # the proxy thread may be late), all before any advice.
+        first, deadline = "", time.time() + WAIT
+        while first.count(": keepalive") < 3 and time.time() < deadline:
+            first += resp.read1(65536).decode()
+        self.assertGreaterEqual(first.count(": keepalive"), 3)
+        self.assertNotIn("response.", first)
         self.assertEqual(self.student.bodies, [], "the held request reached the student")
-        time.sleep(0.2)
         result = {}
         t = threading.Thread(target=lambda: result.update(self.stepper.step("ADV-X", 5, timeout=WAIT)))
         t.start()
