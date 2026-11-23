@@ -1,0 +1,27 @@
+event: response.created
+data: {"response":{"id":"resp_9e0c0e8f8caecba0","created_at":1795401351,"incomplete_details":null,"instructions":null,"metadata":null,"model":"student","object":"response","output":[],"parallel_tool_calls":false,"temperature":1.0,"tool_choice":"auto","tools":[{"name":"exec_command","parameters":{"type":"object","properties":{"cmd":{"type":"string","description":"Shell command to execute."},"workdir":{"type":"string","description":"Working directory for the command. Defaults to the turn cwd."}},"required":["cmd"],"additionalProperties":false},"strict":false,"type":"function","defer_loading":null,"description":"Runs a command in a PTY, returning output or a session ID for ongoing interaction."}],"top_p":1.0,"background":false,"max_output_tokens":4096,"max_tool_calls":null,"previous_response_id":null,"prompt":null,"reasoning":null,"service_tier":"auto","status":"in_progress","text":{"format":null,"verbosity":"low"},"top_logprobs":null,"truncation":"disabled","usage":null,"user":null,"presence_penalty":0.0,"frequency_penalty":0.0,"kv_transfer_params":null,"input_messages":null,"output_messages":null},"sequence_number":0,"type":"response.created"}
+
+event: response.in_progress
+data: {"response":{"id":"resp_9e0c0e8f8caecba0","created_at":1795401351,"incomplete_details":null,"instructions":null,"metadata":null,"model":"student","object":"response","output":[],"parallel_tool_calls":false,"temperature":1.0,"tool_choice":"auto","tools":[{"name":"exec_command","parameters":{"type":"object","properties":{"cmd":{"type":"string","description":"Shell command to execute."},"workdir":{"type":"string","description":"Working directory for the command. Defaults to the turn cwd."}},"required":["cmd"],"additionalProperties":false},"strict":false,"type":"function","defer_loading":null,"description":"Runs a command in a PTY, returning output or a session ID for ongoing interaction."}],"top_p":1.0,"background":false,"max_output_tokens":4096,"max_tool_calls":null,"previous_response_id":null,"prompt":null,"reasoning":null,"service_tier":"auto","status":"in_progress","text":{"format":null,"verbosity":"low"},"top_logprobs":null,"truncation":"disabled","usage":null,"user":null,"presence_penalty":0.0,"frequency_penalty":0.0,"kv_transfer_params":null,"input_messages":null,"output_messages":null},"sequence_number":1,"type":"response.in_progress"}
+
+event: response.output_item.added
+data: {"item":{"arguments":"","call_id":"call_82517ce8f6a98614","name":"exec_command","type":"function_call","id":"81b3c7aa796e5c00","namespace":null,"status":"in_progress"},"output_index":0,"sequence_number":2,"type":"response.output_item.added"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"{","item_id":"81b3c7aa796e5c00","output_index":0,"sequence_number":3,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"\"cmd\": \"ls -la\"","item_id":"81b3c7aa796e5c00","output_index":0,"sequence_number":4,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"}","item_id":"81b3c7aa796e5c00","output_index":0,"sequence_number":5,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.done
+data: {"arguments":"{\"cmd\": \"ls -la\"}","item_id":"81b3c7aa796e5c00","name":"exec_command","output_index":0,"sequence_number":6,"type":"response.function_call_arguments.done"}
+
+event: response.output_item.done
+data: {"item":{"arguments":"{\"cmd\": \"ls -la\"}","call_id":"call_82517ce8f6a98614","name":"exec_command","type":"function_call","id":"81b3c7aa796e5c00","namespace":null,"status":"completed"},"output_index":0,"sequence_number":7,"type":"response.output_item.done"}
+
+event: response.completed
+data: {"response":{"id":"resp_9e0c0e8f8caecba0","created_at":1795401351,"incomplete_details":null,"instructions":null,"metadata":null,"model":"student","object":"response","output":[{"arguments":"{\"cmd\": \"ls -la\"}","call_id":"chatcmpl-tool-b5141605de2b9869","name":"exec_command","type":"function_call","id":"fc_8a8eaf8288d9d215","namespace":null,"status":"completed"}],"parallel_tool_calls":false,"temperature":1.0,"tool_choice":"auto","tools":[{"name":"exec_command","parameters":{"type":"object","properties":{"cmd":{"type":"string","description":"Shell command to execute."},"workdir":{"type":"string","description":"Working directory for the command. Defaults to the turn cwd."}},"required":["cmd"],"additionalProperties":false},"strict":false,"type":"function","defer_loading":null,"description":"Runs a command in a PTY, returning output or a session ID for ongoing interaction."}],"top_p":1.0,"background":false,"max_output_tokens":4096,"max_tool_calls":null,"previous_response_id":null,"prompt":null,"reasoning":null,"service_tier":"auto","status":"completed","text":{"format":null,"verbosity":"low"},"top_logprobs":null,"truncation":"disabled","usage":{"input_tokens":6802,"input_tokens_details":{"cached_tokens":0,"input_tokens_per_turn":[],"cached_tokens_per_turn":[]},"output_tokens":24,"output_tokens_details":{"reasoning_tokens":0,"tool_output_tokens":0,"output_tokens_per_turn":[],"tool_output_tokens_per_turn":[]},"total_tokens":6826},"user":null,"presence_penalty":0.0,"frequency_penalty":0.0,"kv_transfer_params":null,"input_messages":null,"output_messages":null},"sequence_number":8,"type":"response.completed"}
+

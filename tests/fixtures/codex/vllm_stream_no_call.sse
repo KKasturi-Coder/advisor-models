@@ -1,0 +1,63 @@
+event: response.created
+data: {"response":{"id":"resp_a59f6ca6a3dcd3af","created_at":1795401351,"incomplete_details":null,"instructions":null,"metadata":null,"model":"student","object":"response","output":[],"parallel_tool_calls":false,"temperature":1.0,"tool_choice":"auto","tools":[{"name":"exec_command","parameters":{"type":"object","properties":{"cmd":{"type":"string","description":"Shell command to execute."},"workdir":{"type":"string","description":"Working directory for the command. Defaults to the turn cwd."}},"required":["cmd"],"additionalProperties":false},"strict":false,"type":"function","defer_loading":null,"description":"Runs a command in a PTY, returning output or a session ID for ongoing interaction."}],"top_p":1.0,"background":false,"max_output_tokens":4096,"max_tool_calls":null,"previous_response_id":null,"prompt":null,"reasoning":null,"service_tier":"auto","status":"in_progress","text":{"format":null,"verbosity":"low"},"top_logprobs":null,"truncation":"disabled","usage":null,"user":null,"presence_penalty":0.0,"frequency_penalty":0.0,"kv_transfer_params":null,"input_messages":null,"output_messages":null},"sequence_number":0,"type":"response.created"}
+
+event: response.in_progress
+data: {"response":{"id":"resp_a59f6ca6a3dcd3af","created_at":1795401351,"incomplete_details":null,"instructions":null,"metadata":null,"model":"student","object":"response","output":[],"parallel_tool_calls":false,"temperature":1.0,"tool_choice":"auto","tools":[{"name":"exec_command","parameters":{"type":"object","properties":{"cmd":{"type":"string","description":"Shell command to execute."},"workdir":{"type":"string","description":"Working directory for the command. Defaults to the turn cwd."}},"required":["cmd"],"additionalProperties":false},"strict":false,"type":"function","defer_loading":null,"description":"Runs a command in a PTY, returning output or a session ID for ongoing interaction."}],"top_p":1.0,"background":false,"max_output_tokens":4096,"max_tool_calls":null,"previous_response_id":null,"prompt":null,"reasoning":null,"service_tier":"auto","status":"in_progress","text":{"format":null,"verbosity":"low"},"top_logprobs":null,"truncation":"disabled","usage":null,"user":null,"presence_penalty":0.0,"frequency_penalty":0.0,"kv_transfer_params":null,"input_messages":null,"output_messages":null},"sequence_number":1,"type":"response.in_progress"}
+
+event: response.output_item.added
+data: {"item":{"id":"8828e0033ed3e0aa","content":[],"role":"assistant","status":"in_progress","type":"message","phase":null},"output_index":0,"sequence_number":2,"type":"response.output_item.added"}
+
+event: response.content_part.added
+data: {"content_index":0,"item_id":"8828e0033ed3e0aa","output_index":0,"part":{"annotations":[],"text":"","type":"output_text","logprobs":[]},"sequence_number":3,"type":"response.content_part.added"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"The","item_id":"8828e0033ed3e0aa","logprobs":[],"output_index":0,"sequence_number":4,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" fix","item_id":"8828e0033ed3e0aa","logprobs":[],"output_index":0,"sequence_number":5,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" is","item_id":"8828e0033ed3e0aa","logprobs":[],"output_index":0,"sequence_number":6,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" complete","item_id":"8828e0033ed3e0aa","logprobs":[],"output_index":0,"sequence_number":7,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":":","item_id":"8828e0033ed3e0aa","logprobs":[],"output_index":0,"sequence_number":8,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" add","item_id":"8828e0033ed3e0aa","logprobs":[],"output_index":0,"sequence_number":9,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"()","item_id":"8828e0033ed3e0aa","logprobs":[],"output_index":0,"sequence_number":10,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" now","item_id":"8828e0033ed3e0aa","logprobs":[],"output_index":0,"sequence_number":11,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" returns","item_id":"8828e0033ed3e0aa","logprobs":[],"output_index":0,"sequence_number":12,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" a","item_id":"8828e0033ed3e0aa","logprobs":[],"output_index":0,"sequence_number":13,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" +","item_id":"8828e0033ed3e0aa","logprobs":[],"output_index":0,"sequence_number":14,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" b","item_id":"8828e0033ed3e0aa","logprobs":[],"output_index":0,"sequence_number":15,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":".","item_id":"8828e0033ed3e0aa","logprobs":[],"output_index":0,"sequence_number":16,"type":"response.output_text.delta"}
+
+event: response.output_text.done
+data: {"content_index":0,"item_id":"8828e0033ed3e0aa","logprobs":[],"output_index":0,"sequence_number":17,"text":"The fix is complete: add() now returns a + b.","type":"response.output_text.done"}
+
+event: response.content_part.done
+data: {"content_index":0,"item_id":"8828e0033ed3e0aa","output_index":0,"part":{"annotations":[],"text":"The fix is complete: add() now returns a + b.","type":"output_text","logprobs":null},"sequence_number":18,"type":"response.content_part.done"}
+
+event: response.output_item.done
+data: {"item":{"id":"8828e0033ed3e0aa","content":[{"annotations":[],"text":"The fix is complete: add() now returns a + b.","type":"output_text","logprobs":null}],"role":"assistant","status":"completed","type":"message","phase":null,"summary":[]},"output_index":0,"sequence_number":19,"type":"response.output_item.done"}
+
+event: response.completed
+data: {"response":{"id":"resp_a59f6ca6a3dcd3af","created_at":1795401351,"incomplete_details":null,"instructions":null,"metadata":null,"model":"student","object":"response","output":[{"id":"msg_af92355de408dbf8","content":[{"annotations":[],"text":"The fix is complete: add() now returns a + b.","type":"output_text","logprobs":null}],"role":"assistant","status":"completed","type":"message","phase":null}],"parallel_tool_calls":false,"temperature":1.0,"tool_choice":"auto","tools":[{"name":"exec_command","parameters":{"type":"object","properties":{"cmd":{"type":"string","description":"Shell command to execute."},"workdir":{"type":"string","description":"Working directory for the command. Defaults to the turn cwd."}},"required":["cmd"],"additionalProperties":false},"strict":false,"type":"function","defer_loading":null,"description":"Runs a command in a PTY, returning output or a session ID for ongoing interaction."}],"top_p":1.0,"background":false,"max_output_tokens":4096,"max_tool_calls":null,"previous_response_id":null,"prompt":null,"reasoning":null,"service_tier":"auto","status":"completed","text":{"format":null,"verbosity":"low"},"top_logprobs":null,"truncation":"disabled","usage":{"input_tokens":6802,"input_tokens_details":{"cached_tokens":0,"input_tokens_per_turn":[],"cached_tokens_per_turn":[]},"output_tokens":13,"output_tokens_details":{"reasoning_tokens":0,"tool_output_tokens":0,"output_tokens_per_turn":[],"tool_output_tokens_per_turn":[]},"total_tokens":6815},"user":null,"presence_penalty":0.0,"frequency_penalty":0.0,"kv_transfer_params":null,"input_messages":null,"output_messages":null},"sequence_number":20,"type":"response.completed"}
+

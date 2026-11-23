@@ -50,11 +50,12 @@ def completed_sse(text="ok", output_tokens=3):
 
 
 class FakeStudent:
-    """The student vLLM: records bodies, answers with SSE, or fails the first
-    ``fail_first`` requests with ``fail_status``."""
+    """The student vLLM: records bodies, answers with SSE (``sse``, default a
+    plain message), or fails the first ``fail_first`` requests with ``fail_status``."""
 
-    def __init__(self, fail_first=0, fail_status=503):
+    def __init__(self, fail_first=0, fail_status=503, sse=None):
         self.bodies, self.fail_first, self.fail_status = [], fail_first, fail_status
+        self.sse = sse
         owner = self
 
         class H(BaseHTTPRequestHandler):
@@ -69,7 +70,7 @@ class FakeStudent:
                     self.send_response(owner.fail_status)
                     self.send_header("Content-Type", "application/json")
                 else:
-                    data = completed_sse()
+                    data = owner.sse or completed_sse()
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(data)))
@@ -236,6 +237,54 @@ class RetryTest(unittest.TestCase):
         self.assertEqual(len(student.bodies), 1)
         self.assertIn("model request failed", text)
         self.assertEqual(stepper.summary()["failed_requests"], 1)
+
+
+@unittest.skipIf(srv is None, "codex_agent_server imports (Flask, requests) not available")
+class VllmStreamTest(unittest.TestCase):
+    """The proxy fixes vLLM 0.20's stream on the way to Codex (codex_stream)."""
+
+    def run_case(self, case):
+        sse = (FIXTURES / f"vllm_stream_{case}.sse").read_bytes()
+        student = FakeStudent(sse=sse)
+        logs = []
+        stepper = cs.CodexStepper(log_fn=logs.append)
+        proxy = ThreadingHTTPServer(("127.0.0.1", 0), srv.make_proxy_handler(stepper, student.url))
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        threading.Thread(target=lambda: stepper.step("a", 5, timeout=WAIT), daemon=True).start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", proxy.server_address[1], timeout=WAIT)
+            conn.request("POST", "/v1/responses", body=json.dumps(read_jsonl("request_codex_config.jsonl")[0]),
+                         headers={"Content-Type": "application/json"})
+            text = conn.getresponse().read().decode()
+            conn.close()
+        finally:
+            stepper.finish("teardown")
+            proxy.shutdown()
+            proxy.server_close()
+            student.close()
+        done = [json.loads(line[5:]) for line in text.splitlines() if line.startswith("data:")]
+        done = [e["item"] for e in done if e.get("type") == "response.output_item.done"]
+        return stepper, logs, text, done
+
+    def test_two_calls_reach_codex_as_one(self):
+        stepper, logs, text, done = self.run_case("two_calls")
+        self.assertEqual([json.loads(i["arguments"])["cmd"] for i in done if i["type"] == "function_call"], ["ls"])
+        s = stepper.summary()
+        self.assertEqual((s["extra_calls_dropped"], s["responses_ok"], s["disallowed_calls"]), (1, 1, 0))
+        self.assertIn({"type": "stream_fix", "request": 1, "dropped_calls": 1, "filled_messages": 0}, logs)
+        self.assertTrue(text.rstrip().endswith("}"))
+        self.assertIn("response.completed", text)
+
+    def test_text_before_call_reaches_codex(self):
+        stepper, _, _, done = self.run_case("text_then_call")
+        self.assertEqual(done[0]["content"][0]["text"], "I'll look at the file first.\n\n")
+        self.assertEqual(stepper.summary()["messages_filled"], 1)
+        self.assertEqual(stepper.output_tokens, 32)  # usage from vLLM's response.completed
+
+    def test_clean_stream_passes_unchanged(self):
+        stepper, logs, text, _ = self.run_case("single")
+        self.assertEqual(text.encode(), (FIXTURES / "vllm_stream_single.sse").read_bytes())
+        self.assertFalse([e for e in logs if e.get("type") == "stream_fix"])
 
 
 class FakeProc:

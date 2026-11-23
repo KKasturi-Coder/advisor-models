@@ -1,0 +1,66 @@
+event: response.created
+data: {"response":{"id":"resp_bb28239a01a213bd","created_at":1795401351,"incomplete_details":null,"instructions":null,"metadata":null,"model":"student","object":"response","output":[],"parallel_tool_calls":false,"temperature":1.0,"tool_choice":"auto","tools":[{"name":"exec_command","parameters":{"type":"object","properties":{"cmd":{"type":"string","description":"Shell command to execute."},"workdir":{"type":"string","description":"Working directory for the command. Defaults to the turn cwd."}},"required":["cmd"],"additionalProperties":false},"strict":false,"type":"function","defer_loading":null,"description":"Runs a command in a PTY, returning output or a session ID for ongoing interaction."}],"top_p":1.0,"background":false,"max_output_tokens":4096,"max_tool_calls":null,"previous_response_id":null,"prompt":null,"reasoning":null,"service_tier":"auto","status":"in_progress","text":{"format":null,"verbosity":"low"},"top_logprobs":null,"truncation":"disabled","usage":null,"user":null,"presence_penalty":0.0,"frequency_penalty":0.0,"kv_transfer_params":null,"input_messages":null,"output_messages":null},"sequence_number":0,"type":"response.created"}
+
+event: response.in_progress
+data: {"response":{"id":"resp_bb28239a01a213bd","created_at":1795401351,"incomplete_details":null,"instructions":null,"metadata":null,"model":"student","object":"response","output":[],"parallel_tool_calls":false,"temperature":1.0,"tool_choice":"auto","tools":[{"name":"exec_command","parameters":{"type":"object","properties":{"cmd":{"type":"string","description":"Shell command to execute."},"workdir":{"type":"string","description":"Working directory for the command. Defaults to the turn cwd."}},"required":["cmd"],"additionalProperties":false},"strict":false,"type":"function","defer_loading":null,"description":"Runs a command in a PTY, returning output or a session ID for ongoing interaction."}],"top_p":1.0,"background":false,"max_output_tokens":4096,"max_tool_calls":null,"previous_response_id":null,"prompt":null,"reasoning":null,"service_tier":"auto","status":"in_progress","text":{"format":null,"verbosity":"low"},"top_logprobs":null,"truncation":"disabled","usage":null,"user":null,"presence_penalty":0.0,"frequency_penalty":0.0,"kv_transfer_params":null,"input_messages":null,"output_messages":null},"sequence_number":1,"type":"response.in_progress"}
+
+event: response.output_item.added
+data: {"item":{"id":"abb0d0c25a3c3f94","content":[],"role":"assistant","status":"in_progress","type":"message","phase":null},"output_index":0,"sequence_number":2,"type":"response.output_item.added"}
+
+event: response.content_part.added
+data: {"content_index":0,"item_id":"abb0d0c25a3c3f94","output_index":0,"part":{"annotations":[],"text":"","type":"output_text","logprobs":[]},"sequence_number":3,"type":"response.content_part.added"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"I","item_id":"abb0d0c25a3c3f94","logprobs":[],"output_index":0,"sequence_number":4,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"'ll","item_id":"abb0d0c25a3c3f94","logprobs":[],"output_index":0,"sequence_number":5,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" look","item_id":"abb0d0c25a3c3f94","logprobs":[],"output_index":0,"sequence_number":6,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" at","item_id":"abb0d0c25a3c3f94","logprobs":[],"output_index":0,"sequence_number":7,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" the","item_id":"abb0d0c25a3c3f94","logprobs":[],"output_index":0,"sequence_number":8,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" file","item_id":"abb0d0c25a3c3f94","logprobs":[],"output_index":0,"sequence_number":9,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" first","item_id":"abb0d0c25a3c3f94","logprobs":[],"output_index":0,"sequence_number":10,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":".\n\n","item_id":"abb0d0c25a3c3f94","logprobs":[],"output_index":0,"sequence_number":11,"type":"response.output_text.delta"}
+
+event: response.output_text.done
+data: {"content_index":0,"item_id":"abb0d0c25a3c3f94","logprobs":[],"output_index":0,"sequence_number":12,"text":"","type":"response.output_text.done"}
+
+event: response.content_part.done
+data: {"content_index":0,"item_id":"abb0d0c25a3c3f94","output_index":0,"part":{"annotations":[],"text":"","type":"output_text","logprobs":[]},"sequence_number":13,"type":"response.content_part.done"}
+
+event: response.output_item.done
+data: {"item":{"id":"abb0d0c25a3c3f94","content":[],"role":"assistant","status":"completed","type":"message","phase":null},"output_index":0,"sequence_number":14,"type":"response.output_item.done"}
+
+event: response.output_item.added
+data: {"item":{"arguments":"","call_id":"call_b675199160dea43e","name":"exec_command","type":"function_call","id":"80b7fc60feceb227","namespace":null,"status":"in_progress"},"output_index":1,"sequence_number":15,"type":"response.output_item.added"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"{","item_id":"80b7fc60feceb227","output_index":1,"sequence_number":16,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"\"cmd\": \"cat calc.py\"","item_id":"80b7fc60feceb227","output_index":1,"sequence_number":17,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"}","item_id":"80b7fc60feceb227","output_index":1,"sequence_number":18,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.done
+data: {"arguments":"{\"cmd\": \"cat calc.py\"}","item_id":"80b7fc60feceb227","name":"exec_command","output_index":1,"sequence_number":19,"type":"response.function_call_arguments.done"}
+
+event: response.output_item.done
+data: {"item":{"arguments":"{\"cmd\": \"cat calc.py\"}","call_id":"call_b675199160dea43e","name":"exec_command","type":"function_call","id":"80b7fc60feceb227","namespace":null,"status":"completed"},"output_index":1,"sequence_number":20,"type":"response.output_item.done"}
+
+event: response.completed
+data: {"response":{"id":"resp_bb28239a01a213bd","created_at":1795401351,"incomplete_details":null,"instructions":null,"metadata":null,"model":"student","object":"response","output":[{"id":"msg_b93f23dd645b3f0b","content":[{"annotations":[],"text":"I'll look at the file first.\n\n","type":"output_text","logprobs":null}],"role":"assistant","status":"completed","type":"message","phase":null},{"arguments":"{\"cmd\": \"cat calc.py\"}","call_id":"chatcmpl-tool-bd629779971a1d1a","name":"exec_command","type":"function_call","id":"fc_82df9f2ec7262a51","namespace":null,"status":"completed"}],"parallel_tool_calls":false,"temperature":1.0,"tool_choice":"auto","tools":[{"name":"exec_command","parameters":{"type":"object","properties":{"cmd":{"type":"string","description":"Shell command to execute."},"workdir":{"type":"string","description":"Working directory for the command. Defaults to the turn cwd."}},"required":["cmd"],"additionalProperties":false},"strict":false,"type":"function","defer_loading":null,"description":"Runs a command in a PTY, returning output or a session ID for ongoing interaction."}],"top_p":1.0,"background":false,"max_output_tokens":4096,"max_tool_calls":null,"previous_response_id":null,"prompt":null,"reasoning":null,"service_tier":"auto","status":"completed","text":{"format":null,"verbosity":"low"},"top_logprobs":null,"truncation":"disabled","usage":{"input_tokens":6802,"input_tokens_details":{"cached_tokens":0,"input_tokens_per_turn":[],"cached_tokens_per_turn":[]},"output_tokens":32,"output_tokens_details":{"reasoning_tokens":0,"tool_output_tokens":0,"output_tokens_per_turn":[],"tool_output_tokens_per_turn":[]},"total_tokens":6834},"user":null,"presence_penalty":0.0,"frequency_penalty":0.0,"kv_transfer_params":null,"input_messages":null,"output_messages":null},"sequence_number":21,"type":"response.completed"}
+
