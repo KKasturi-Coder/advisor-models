@@ -65,8 +65,17 @@ case "$E10_GATE" in
     # (codex_agent_server.py, set by gate_run_codex.sh); not authorized by A4.
     g1codex) MAX_STEPS=1; RUN_NAME=exp-10_arm-g1smokegrpocodex_split-tenacitytrain_seed-0 ;;
     g2codex) MAX_STEPS=3; RUN_NAME=exp-10_arm-g2smokegrpocodex_split-tenacitytrain_seed-0 ;;
+    # Arm G's full run with the Codex student (Krishna, 23 Nov 2026: full
+    # permission from Scott and Sanath). E10_TOTAL_STEPS is fixed at G2: 295
+    # (E7's count) or 150 (spec §3).
+    fullcodex)
+        MAX_STEPS=""; RUN_NAME=exp-10_arm-grpoloracodex_split-tenacitytrain_seed-0
+        case "${E10_TOTAL_STEPS:-}" in
+            295|150) ;;
+            *) echo "E10 STOP: E10_GATE=fullcodex needs E10_TOTAL_STEPS=295 or 150 (fixed at G2), got '${E10_TOTAL_STEPS:-}'." >&2; exit 2 ;;
+        esac ;;
     "") MAX_STEPS="" ;;
-    *) echo "E10_GATE must be g1 or g2 (amendment A4), or g1codex/g2codex, got '$E10_GATE'." >&2; exit 2 ;;
+    *) echo "E10_GATE must be g1 or g2 (amendment A4), g1codex/g2codex or fullcodex, got '$E10_GATE'." >&2; exit 2 ;;
 esac
 CKPT_ROOT="${CKPT_ROOT:-$HOME/e10-work/ckpts}"
 EXPORT_ROOT="${EXPORT_ROOT:-$HOME/e10-work/exports}"
@@ -76,6 +85,10 @@ EPOCHS="${EPOCHS:-TBD_BY_G2}"
 if [ -n "$MAX_STEPS" ]; then
     # One epoch is 14 steps (56 issues / 4); the step cap ends the gate run early.
     EPOCHS=1
+fi
+if [ "$E10_GATE" = "fullcodex" ]; then
+    # Enough 14-step epochs to cover E10_TOTAL_STEPS; max_training_steps stops it exactly there.
+    EPOCHS=$(( (E10_TOTAL_STEPS + 13) / 14 ))
 fi
 # G1 fixes the advisor vLLM's memory share next to the student (0.40) and the trainer.
 ADVISOR_VLLM_MEM="${ADVISOR_VLLM_MEM:-TBD_BY_G1}"
@@ -148,6 +161,9 @@ OVERRIDES=(
 if [ -n "$MAX_STEPS" ]; then
     OVERRIDES+=(trainer.max_training_steps=$MAX_STEPS)
 fi
+if [ "$E10_GATE" = "fullcodex" ]; then
+    OVERRIDES+=(trainer.max_training_steps=$E10_TOTAL_STEPS)
+fi
 
 if [ "${E10_PRINT_OVERRIDES:-0}" = "1" ]; then
     printf '%s\n' "${OVERRIDES[@]}"
@@ -155,7 +171,7 @@ if [ "${E10_PRINT_OVERRIDES:-0}" = "1" ]; then
 fi
 
 if [ -z "$E10_GATE" ]; then
-    echo "E10 STOP: no amendment authorizes a full E10 training run yet (A4 allows E10_GATE=g1 or g2 only)." >&2
+    echo "E10 STOP: the mini-swe-agent full run is not authorized (A4 allows E10_GATE=g1 or g2; the Codex full run is E10_GATE=fullcodex)." >&2
     echo "Remove this guard only in the commit that records the authorizing amendment." >&2
     exit 1
 fi
@@ -163,7 +179,7 @@ if ! [[ "$ADVISOR_VLLM_MEM" =~ ^0\.[0-9]+$ ]]; then
     echo "E10 STOP: set ADVISOR_VLLM_MEM (the advisor vLLM's memory share, e.g. 0.25) for the $E10_GATE run." >&2
     exit 1
 fi
-echo "E10 $E10_GATE (amendment A4): $RUN_NAME, $MAX_STEPS step(s), advisor vLLM memory $ADVISOR_VLLM_MEM" >&2
+echo "E10 $E10_GATE: $RUN_NAME, ${MAX_STEPS:-${E10_TOTAL_STEPS:-?}} step(s), advisor vLLM memory $ADVISOR_VLLM_MEM" >&2
 
 # Environment the run will need (agent and eval servers on the Spark, local student):
 #   AGENT_SERVER_URL=http://localhost:8081 EVAL_SERVER_URL=http://localhost:8082

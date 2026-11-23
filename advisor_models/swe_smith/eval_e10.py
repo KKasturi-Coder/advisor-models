@@ -65,10 +65,11 @@ drops errored issues from every arm.
 The advisor is any OpenAI-compatible vLLM server (``scripts/e10_serve_advisor.sh``
 for U). The student runs inside the agent server; this process never calls it.
 
-Guard: no amendment authorizes an A or U pass yet (A4 excludes them), so the
-runner refuses to run issues. ``--check`` only checks the servers and prints the
-plan. Add an arm to ``AUTHORIZED`` only in the commit that records the
-amendment authorizing it.
+Guard: the runner refuses to run issues for an arm not in ``AUTHORIZED``.
+Authorized (Krishna, 23 Nov 2026): ``alonecodex``, ``untrainedcodex`` and
+``grpoloracodex`` only. ``--check`` only checks the servers and prints the
+plan. Add an arm to ``AUTHORIZED`` only in the commit that records who
+authorized it.
 
 Usage (on the Spark, agent and eval servers up as for G1):
     AGENT_SERVER_URL=http://localhost:8081 EVAL_SERVER_URL=http://localhost:8082 \\
@@ -99,9 +100,16 @@ from .reward import e7_reward
 
 SCHEMA_VERSION = 1
 
-# Arm -> the amendment that authorizes its eval passes. Empty: A4 does not
-# authorize A or U. Add an entry only in the commit that records the amendment.
-AUTHORIZED: Dict[str, str] = {}
+# Arm -> who authorized its eval passes. Add an entry only in the commit that
+# records the authorization. The mini-swe-agent arms (alone, untrained,
+# grpolora) stay unauthorized: only the Codex harness runs.
+_CODEX_RUN = ("Krishna Kasturi, 23 Nov 2026: full permission from Scott and Sanath to run "
+              "E10 as Krishna chooses; Codex harness, arms G, A and U (P and P6 dropped)")
+AUTHORIZED: Dict[str, str] = {
+    "alonecodex": _CODEX_RUN,
+    "untrainedcodex": _CODEX_RUN,
+    "grpoloracodex": _CODEX_RUN,
+}
 
 
 class ArmSpec(NamedTuple):
