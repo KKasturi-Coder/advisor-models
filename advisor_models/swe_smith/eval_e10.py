@@ -3,6 +3,10 @@
   A  ``alone``      the student alone: one agent session per issue, no advice
   U  ``untrained``  the student with the untrained Qwen2.5-7B-Instruct advisor
 
+``alonecodex`` and ``untrainedcodex`` are the same two protocols with the Codex
+student (codex_agent_server.py); each arm refuses an agent server of the other
+harness (its /health ``harness`` field).
+
 One invocation is one pass of one arm over the 49 test issues, with its own run
 id (spec §3): ``exp-10_arm-<arm>_split-tenacityval_seed-0``, then ``_run-2`` and
 ``_run-3`` for passes 2 and 3. Each pass writes a run dir:
@@ -73,7 +77,16 @@ SCHEMA_VERSION = 1
 # authorize A or U. Add an entry only in the commit that records the amendment.
 AUTHORIZED: Dict[str, str] = {}
 
-ARMS = ("alone", "untrained")
+ARMS = ("alone", "untrained", "alonecodex", "untrainedcodex")
+# Arm -> (protocol, harness). The codex arms run the same A and U protocols with
+# the Codex student (codex_agent_server.py); the runner checks the agent server's
+# /health so an arm never runs against the other harness's server.
+PROTOCOL = {
+    "alone": ("alone", "mini"),
+    "untrained": ("untrained", "mini"),
+    "alonecodex": ("alone", "codex"),
+    "untrainedcodex": ("untrained", "codex"),
+}
 PASSES = (1, 2, 3)
 N_TEST_ISSUES = 49
 UNTRAINED_ADVISOR = "Qwen/Qwen2.5-7B-Instruct"
@@ -234,7 +247,7 @@ def run_issue(
         session_id = agent.create_session(instance, model_name=agent_model)
         row["session_id"] = session_id
 
-        if arm == "alone":
+        if PROTOCOL[arm][0] == "alone":
             result = agent.execute_step(session_id, "", max_steps=STUDENT_MAX_STEPS)
             _check_step(result)
         else:
@@ -437,7 +450,7 @@ def run_pass(
 
     traj_dir = run_dir / "trajectories"
     records = [rec for row, turns in outputs for rec in build_turn_records(run, row, turns)]
-    if arm != "alone":
+    if PROTOCOL[arm][0] != "alone":
         traj_dir.mkdir(parents=True, exist_ok=True)
         with gzip.open(traj_dir / "eval.jsonl.gz", "wt", encoding="utf-8") as f:
             for rec in records:
@@ -505,8 +518,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         servers["student"] = server_info(args.student_url)
     except Exception as e:
         problems.append(f"student server at {args.student_url}: {e}")
+    harness = PROTOCOL[args.arm][1]
+    agent_url = os.environ.get("AGENT_SERVER_URL")
+    if agent_url:
+        try:
+            served = requests.get(f"{agent_url.rstrip('/')}/health", timeout=10).json().get("harness", "mini")
+            servers["agent"] = {"url": agent_url, "harness": served}
+            if served != harness:
+                problems.append(f"arm {args.arm} needs the {harness} agent server; {agent_url} is {served}")
+        except Exception as e:
+            problems.append(f"agent server at {agent_url}: {e}")
     advisor = None
-    if args.arm == "untrained":
+    if PROTOCOL[args.arm][0] == "untrained":
         try:
             servers["advisor"] = server_info(args.advisor_url)
             served = {m["id"]: m for m in servers["advisor"]["models"]}
@@ -523,11 +546,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         **code,
         "authorized_by": AUTHORIZED.get(args.arm),
         "split": "tenacityval",
+        "harness": harness,
         "data_file": os.path.relpath(args.data_file, repo_root),
         "data_sha256": sha256(args.data_file),
         "n_issues": len(issues),
         "agent_model": args.agent_model,
-        "advisor": None if args.arm == "alone" else {"model": UNTRAINED_ADVISOR,
+        "advisor": None if PROTOCOL[args.arm][0] == "alone" else {"model": UNTRAINED_ADVISOR,
                                                      "served_name": args.advisor_model},
         "protocol": {"eval_sampling": EVAL_SAMPLING, "steps_per_advice": STEPS_PER_ADVICE,
                      "student_max_steps": STUDENT_MAX_STEPS,
