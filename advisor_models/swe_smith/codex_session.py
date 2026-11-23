@@ -45,8 +45,12 @@ from .features import FeatureTracker
 
 STEP_LIMIT = 40
 # The one tool the student gets, and the arguments it may pass: a command and
-# where to run it, like mini-swe-agent's single bash block. PROVISIONAL until
-# the stub findings settle Codex's shell tool (yield time, tty).
+# where to run it, like mini-swe-agent's single bash block (stub findings
+# option (a)). write_stdin, tty and yield_time_ms are not offered, so a command
+# still running after exec_command's default yield (10 s) comes back as a
+# session id the student cannot poll: it counts as a timed-out command, where
+# mini-swe-agent waits 60 s. Codex executes the call, so the proxy cannot
+# change that default.
 ALLOWED_TOOLS = ("exec_command",)
 SHELL_PARAMS = ("cmd", "workdir")
 # Below RemoteAgentClient's 600 s request timeout, so a slow step returns an
@@ -343,12 +347,21 @@ class CodexStepper:
 
 
 def codex_config(proxy_port: int, model: str = "student", context_window: int = 65536) -> str:
-    """config.toml for the student's Codex. PROVISIONAL: the tool switches below
-    do not remove exec_command's siblings in Codex 0.164 (stub findings), which is
-    why prepare_body filters the tools; they still turn off what they can."""
+    """config.toml for the student's Codex.
+
+    No model catalog: Codex uses its fallback metadata for "student" (no
+    apply_patch; a 17k-character system prompt, against 21.5k for the gpt-5.5
+    entry, which also calls the model GPT-5 and sets a reasoning effort).
+    Stub findings (22 Nov, ~/e10-cx-work/stub/FINDINGS.md): no config switch in
+    0.164 removes write_stdin (unified_exec cannot be turned off), so the tool
+    set is enforced by prepare_body, not here. These switches only remove what
+    they can, so fewer tools are offered at all: request_user_input (the
+    [tools] table; a bare false fails --strict-config), web search, and the
+    feature-gated tools. context_window is the student's --max-model-len.
+    """
     disabled = ["multi_agent", "goals", "image_generation", "computer_use", "browser_use",
                 "browser_use_external", "apps", "memories", "view_image", "sleep_tool",
-                "tool_suggest", "skill_search"]
+                "tool_suggest", "skill_search", "shell_snapshot"]
     features = "".join(f"{name} = false\n" for name in disabled)
     return f"""model = "{model}"
 model_provider = "e10cx"
@@ -357,6 +370,9 @@ model_context_window = {context_window}
 
 [features]
 {features}
+[tools]
+experimental_request_user_input = {{ enabled = false }}
+
 [model_providers.e10cx]
 name = "e10cx-proxy"
 base_url = "http://127.0.0.1:{proxy_port}/v1"
