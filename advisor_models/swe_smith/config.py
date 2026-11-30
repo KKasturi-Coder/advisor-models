@@ -239,8 +239,11 @@ def compute_score_local(patch: str, instance: dict) -> Tuple[float, str, str]:
     # the try below on purpose: a misconfigured override must raise, not turn
     # into a silent reward of 0.
     from .swesmith_arm import install as install_swesmith_arm
+    from .swesmith_k8s import install as install_swesmith_k8s
 
     install_swesmith_arm()
+    # E10 on Nautilus (E10_CONTAINER_BACKEND=k8s): grade in pods, not Docker.
+    install_swesmith_k8s()
 
     try:
         from swesmith.harness.eval import run_evaluation

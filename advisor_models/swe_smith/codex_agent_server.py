@@ -64,6 +64,7 @@ from .codex_proxy import (
 )
 from .codex_session import CodexStepper, codex_config
 from .codex_stream import StreamFixer
+from .container_backend import KubeBackend, use_k8s
 from .features import diff_hash
 from .images import resolve_image_name
 
@@ -274,6 +275,9 @@ class CodexSession:
         self.n_messages_logged = 0
         self._log_lock = threading.Lock()
         self._cleaned = False
+        # E10 on Nautilus (E10_CONTAINER_BACKEND=k8s): the session container is a
+        # pod; see container_backend.py. Otherwise Docker, as on the Spark.
+        self.kube: Optional[KubeBackend] = KubeBackend() if use_k8s() else None
 
         self.log_dir = Path(log_dir).expanduser() if log_dir else None
         self.work_dir = Path(tempfile.mkdtemp(prefix=f"e10cx-{session_id[:8]}-"))
@@ -302,20 +306,37 @@ class CodexSession:
         image = resolve_image_name(self.instance)
         if not image:
             raise ValueError(f"No image_name in instance {instance_id}")
-        if not Path(self.codex_pkg, "bin", "codex").exists():
-            raise FileNotFoundError(f"no Codex binary under {self.codex_pkg}")
-        _docker("run", "-d", "--rm", "--network", "host", "--name", self.container,
-                "-v", f"{self.codex_pkg}:{CODEX_DIR}:ro", "-w", REPO_DIR, image, "sleep", "4h")
-        _docker("exec", self.container, "git", "fetch", "--all", timeout=120, check=False)
-        _docker("exec", self.container, "git", "checkout", instance_id)
-        self.original_commit = _docker("exec", self.container, "git", "rev-parse", "HEAD").stdout.strip()
+        if self.kube:
+            # The Codex package comes from E10_CODEX_IMAGE (initContainer), not a host path.
+            self.kube.start(self.container, image, ["sleep", "4h"], role="sess", workdir=REPO_DIR,
+                            with_codex=True)
+        else:
+            if not Path(self.codex_pkg, "bin", "codex").exists():
+                raise FileNotFoundError(f"no Codex binary under {self.codex_pkg}")
+            _docker("run", "-d", "--rm", "--network", "host", "--name", self.container,
+                    "-v", f"{self.codex_pkg}:{CODEX_DIR}:ro", "-w", REPO_DIR, image, "sleep", "4h")
+        self._exec("git", "fetch", "--all", timeout=120, check=False)
+        self._exec("git", "checkout", instance_id)
+        self.original_commit = self._exec("git", "rev-parse", "HEAD").stdout.strip()
 
-        self.proxy = ThreadingHTTPServer(("127.0.0.1", 0), make_proxy_handler(self.stepper, self.student_url))
+        # On the Spark, Codex shares the host network and reaches the proxy on
+        # 127.0.0.1. A session pod has its own network: the proxy listens on all
+        # interfaces and Codex calls this pod's IP (E10_PROXY_HOST).
+        bind_host, proxy_host = "127.0.0.1", "127.0.0.1"
+        if self.kube:
+            proxy_host = os.environ.get("E10_PROXY_HOST", "").strip()
+            if not proxy_host:
+                raise RuntimeError("E10_PROXY_HOST (this pod's IP) is not set; session pods cannot reach the proxy")
+            bind_host = "0.0.0.0"
+        self.proxy = ThreadingHTTPServer((bind_host, 0), make_proxy_handler(self.stepper, self.student_url))
         threading.Thread(target=self.proxy.serve_forever, daemon=True).start()
         cfg = self.work_dir / "config.toml"
-        cfg.write_text(codex_config(self.proxy.server_address[1]))
-        _docker("exec", self.container, "mkdir", "-p", CODEX_HOME)
-        _docker("cp", str(cfg), f"{self.container}:{CODEX_HOME}/config.toml")
+        cfg.write_text(codex_config(self.proxy.server_address[1], host=proxy_host))
+        self._exec("mkdir", "-p", CODEX_HOME)
+        if self.kube:
+            self.kube.copy_in(str(cfg), self.container, f"{CODEX_HOME}/config.toml")
+        else:
+            _docker("cp", str(cfg), f"{self.container}:{CODEX_HOME}/config.toml")
 
         self._log({"type": "initialization", "timestamp": datetime.now().isoformat(),
                    "session_id": self.session_id, "instance_id": instance_id,
@@ -328,13 +349,19 @@ class CodexSession:
         task = f"{self.instance.get('problem_statement', '')}\n\n{TASK_INSTRUCTION}"
         self.events_file = open(self.events_path, "w")
         self.stderr_file = open(self.work_dir / "codex_stderr.log", "w")
-        self.proc = subprocess.Popen(
-            ["docker", "exec", "-w", REPO_DIR, "-e", f"CODEX_HOME={CODEX_HOME}",
-             "-e", "E10CX_PROXY_KEY=unused",
-             "-e", f"PATH={CODEX_DIR}/codex-path:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-             self.container, f"{CODEX_DIR}/bin/codex", "exec", "--json", "--strict-config",
-             "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check", task],
-            stdin=subprocess.DEVNULL, stdout=self.events_file, stderr=self.stderr_file)
+        codex_env = {"CODEX_HOME": CODEX_HOME, "E10CX_PROXY_KEY": "unused",
+                     "PATH": f"{CODEX_DIR}/codex-path:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
+        codex_argv = [f"{CODEX_DIR}/bin/codex", "exec", "--json", "--strict-config",
+                      "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check", task]
+        if self.kube:
+            argv = self.kube.exec_argv(self.container, codex_argv, workdir=REPO_DIR, env=codex_env)
+        else:
+            argv = ["docker", "exec", "-w", REPO_DIR]
+            for k, v in codex_env.items():
+                argv += ["-e", f"{k}={v}"]
+            argv += [self.container, *codex_argv]
+        self.proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=self.events_file,
+                                     stderr=self.stderr_file)
         threading.Thread(target=self._watch, daemon=True).start()
 
     def _watch(self):
@@ -343,7 +370,7 @@ class CodexSession:
             self.proc.wait(timeout=CODEX_TIMEOUT_S)
         except subprocess.TimeoutExpired:
             timed_out = True
-            _docker("exec", self.container, "pkill", "-f", "codex", check=False)
+            self._exec("pkill", "-f", "codex", check=False)
             try:
                 self.proc.wait(timeout=30)
             except subprocess.TimeoutExpired:
@@ -360,6 +387,14 @@ class CodexSession:
 
     # ------------------------------------------------------------ helpers
 
+    def _exec(self, *argv: str, workdir: Optional[str] = None, timeout: int = 300,
+              check: bool = True) -> subprocess.CompletedProcess:
+        """``docker exec`` on the Spark, ``kubectl exec`` on Nautilus."""
+        if self.kube:
+            return self.kube.exec(self.container, argv, workdir=workdir, timeout=timeout, check=check)
+        wd = ("-w", workdir) if workdir else ()
+        return _docker("exec", *wd, self.container, *argv, timeout=timeout, check=check)
+
     def _log(self, entry: Dict[str, Any]):
         if not self.log_file:
             return
@@ -375,8 +410,7 @@ class CodexSession:
         if not self.original_commit:
             return None
         try:
-            proc = _docker("exec", "-w", REPO_DIR, self.container, "git", "diff", self.original_commit,
-                           timeout=60, check=False)
+            proc = self._exec("git", "diff", self.original_commit, workdir=REPO_DIR, timeout=60, check=False)
         except Exception:
             return None
         return proc.stdout if proc.returncode == 0 else None
@@ -413,12 +447,15 @@ class CodexSession:
         self._cleaned = True
         self.stepper.finish("cleanup")
         if self.proc and self.proc.poll() is None:
-            _docker("exec", self.container, "pkill", "-f", "codex", check=False, timeout=30)
+            self._exec("pkill", "-f", "codex", check=False, timeout=30)
             try:
                 self.proc.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
-        _docker("rm", "-f", self.container, check=False, timeout=60)
+        if self.kube:
+            self.kube.delete(self.container)
+        else:
+            _docker("rm", "-f", self.container, check=False, timeout=60)
         if self.proxy:
             self.proxy.shutdown()
             self.proxy.server_close()

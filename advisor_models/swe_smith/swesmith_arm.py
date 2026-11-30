@@ -71,7 +71,8 @@ def image_key(owner: str, repo: str, commit: str) -> str:
 
 def _image_matches(image: str, owner: str, repo: str, commit: str) -> bool:
     # hecate/swesmith.arm64.jd_1776_tenacity.0d40e76f:e10 -> ...jd_1776_tenacity.0d40e76f
-    name = image.rsplit("/", 1)[-1].split(":", 1)[0].lower()
+    # (a digest, ``...0d40e76f@sha256:...`` or ``...:e10@sha256:...``, is dropped too)
+    name = image.split("@", 1)[0].rsplit("/", 1)[-1].split(":", 1)[0].lower()
     return name.endswith("." + image_key(owner, repo, commit))
 
 

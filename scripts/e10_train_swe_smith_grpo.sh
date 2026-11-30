@@ -24,6 +24,11 @@
 # Required on the Spark (spark/README.md): trainer.flash_attn=false,
 # trainer.remove_microbatch_padding=false.
 #
+# On Nautilus (amendment A6 draft; hecate nautilus/run_gate.sh) the same overrides
+# run unchanged, with E10_PLATFORM=nautilus: the trainer has its own discrete GPU,
+# so main_swe_smith_upstream.py leaves upstream's offload and vLLM sleep on
+# (spark_resident off), and sessions/grading run in pods (E10_CONTAINER_BACKEND=k8s).
+#
 # zero_reward_on_non_stop: upstream's rule, kept as is (Scott, 13 Nov; recorded
 # as a deviation from E7 in the spec). Exact condition at SkyRL 3e8700f,
 # skyrl/train/generators/skyrl_gym_generator.py:

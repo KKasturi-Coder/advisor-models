@@ -435,7 +435,8 @@ class CodexStepper:
             }
 
 
-def codex_config(proxy_port: int, model: str = "student", context_window: int = 65536) -> str:
+def codex_config(proxy_port: int, model: str = "student", context_window: int = 65536,
+                 host: str = "127.0.0.1") -> str:
     """config.toml for the student's Codex.
 
     No model catalog: Codex uses its fallback metadata for "student" (no
@@ -447,6 +448,8 @@ def codex_config(proxy_port: int, model: str = "student", context_window: int = 
     they can, so fewer tools are offered at all: request_user_input (the
     [tools] table; a bare false fails --strict-config), web search, and the
     feature-gated tools. context_window is the student's --max-model-len.
+    host is where Codex reaches the proxy: 127.0.0.1 on the Spark (host network),
+    the agent pod's IP on Nautilus (E10_PROXY_HOST).
     """
     disabled = ["multi_agent", "goals", "image_generation", "computer_use", "browser_use",
                 "browser_use_external", "apps", "memories", "view_image", "sleep_tool",
@@ -464,7 +467,7 @@ experimental_request_user_input = {{ enabled = false }}
 
 [model_providers.e10cx]
 name = "e10cx-proxy"
-base_url = "http://127.0.0.1:{proxy_port}/v1"
+base_url = "http://{host}:{proxy_port}/v1"
 wire_api = "responses"
 env_key = "E10CX_PROXY_KEY"
 request_max_retries = 0

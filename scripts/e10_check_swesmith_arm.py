@@ -126,6 +126,11 @@ def main() -> int:
         print("SWESMITH_IMAGE_OVERRIDE is not set; refusing to run.", file=sys.stderr)
         return 2
     print(f"swesmith_arm: {describe()}", flush=True)
+    # E10 on Nautilus (E10_CONTAINER_BACKEND=k8s): grading containers are pods (W').
+    from advisor_models.swe_smith.swesmith_k8s import describe as describe_k8s, install as install_k8s
+
+    if install_k8s():
+        print(f"swesmith_k8s: {describe_k8s()}", flush=True)
 
     g0b = {r["instance_id"]: r for r in map(json.loads, open(args.g0b)) if r}
     rows = load_instances(Path(args.data_dir))

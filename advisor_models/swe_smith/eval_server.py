@@ -82,6 +82,10 @@ def main():
 
     if install():
         logger.info(f"swesmith_arm active: {describe()}")
+    # E10 on Nautilus: grading containers are pods (no-op unless E10_CONTAINER_BACKEND=k8s).
+    from .swesmith_k8s import describe as describe_k8s, install as install_k8s
+    if install_k8s():
+        logger.info(f"swesmith_k8s active: {describe_k8s()}")
 
     logger.info(f"Starting server on {args.host}:{args.port}")
     app.run(host=args.host, port=args.port, threaded=True)

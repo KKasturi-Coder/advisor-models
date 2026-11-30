@@ -12,6 +12,9 @@ from typing import Dict, Any
 logger = logging.getLogger(__name__)
 
 
+
+SESSION_CREATE_TIMEOUT_S = int(os.environ.get("E10_SESSION_CREATE_TIMEOUT", "120"))
+
 class RemoteAgentClient:
     """Client for communicating with remote agent execution server."""
 
@@ -73,7 +76,9 @@ class RemoteAgentClient:
             response = requests.post(
                 f"{self.server_url}/agent/session/create",
                 json=payload,
-                timeout=120,  # Container startup can take time
+                # Container startup can take time. E10 on Nautilus: a session is a
+                # pod (scheduling, image pull), so E10_SESSION_CREATE_TIMEOUT raises it.
+                timeout=SESSION_CREATE_TIMEOUT_S,
             )
 
             response.raise_for_status()
@@ -88,7 +93,7 @@ class RemoteAgentClient:
 
         except requests.exceptions.Timeout:
             logger.error("Session creation timeout")
-            raise RuntimeError("Session creation timeout after 120s")
+            raise RuntimeError(f"Session creation timeout after {SESSION_CREATE_TIMEOUT_S}s")
         except Exception as e:
             logger.error(f"Error creating session: {e}")
             raise RuntimeError(f"Failed to create session: {str(e)}")
