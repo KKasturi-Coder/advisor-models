@@ -87,10 +87,10 @@ class RunIdTest(unittest.TestCase):
             eval_e10.run_id("alone", 4)
 
     def test_only_codex_arms_authorized(self):
-        # Krishna, 23 Nov 2026: the Codex harness's A, U and G only; the
-        # mini-swe-agent arms and the GU smoke checks stay unauthorized.
+        # Krishna, 23 Nov 2026: the Codex harness's A, U and G; 3 Dec 2026: the
+        # Codex GU smoke check as C2 on Nautilus. The mini-swe-agent arms stay unauthorized.
         self.assertEqual(set(eval_e10.AUTHORIZED),
-                         {"alonecodex", "untrainedcodex", "grpoloracodex"})
+                         {"alonecodex", "untrainedcodex", "grpoloracodex", "gusmokeuntrainedcodex"})
         for arm in eval_e10.AUTHORIZED:
             self.assertEqual(eval_e10.ARM_SPEC[arm].harness, "codex")
 

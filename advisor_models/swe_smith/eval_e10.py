@@ -67,7 +67,7 @@ for U). The student runs inside the agent server; this process never calls it.
 
 Guard: the runner refuses to run issues for an arm not in ``AUTHORIZED``.
 Authorized (Krishna, 23 Nov 2026): ``alonecodex``, ``untrainedcodex`` and
-``grpoloracodex`` only. ``--check`` only checks the servers and prints the
+``grpoloracodex``; ``gusmokeuntrainedcodex`` as C2 on Nautilus (Krishna, 3 Dec 2026). ``--check`` only checks the servers and prints the
 plan. Add an arm to ``AUTHORIZED`` only in the commit that records who
 authorized it.
 
@@ -109,6 +109,9 @@ AUTHORIZED: Dict[str, str] = {
     "alonecodex": _CODEX_RUN,
     "untrainedcodex": _CODEX_RUN,
     "grpoloracodex": _CODEX_RUN,
+    # C2 on Nautilus (A6): one live Codex session with the untrained advisor on one training issue.
+    "gusmokeuntrainedcodex": ("Krishna Kasturi, 3 Dec 2026: C2 on Nautilus (amendment A6), "
+                              "a connection check whose result is not recorded"),
 }
 
 
