@@ -29,6 +29,7 @@ try:
 except Exception:  # pragma: no cover - depends on the machine
     srv = None
 
+from advisor_models.swe_smith import codex_mini
 from advisor_models.swe_smith import codex_session as cs
 from advisor_models.swe_smith.codex_proxy import format_advice
 
@@ -40,10 +41,14 @@ def read_jsonl(name):
     return [json.loads(line) for line in (FIXTURES / name).read_text().splitlines()]
 
 
-def completed_sse(text="ok", output_tokens=3):
+CALL = {"type": "function_call", "name": "exec_command", "call_id": "call_1", "arguments": '{"cmd": "ls"}'}
+
+
+def completed_sse(text="ok", output_tokens=3, calls=(CALL,)):
+    """A finished reply; by default with one exec_command call (a valid step)."""
     resp = {"id": "resp_1", "status": "completed",
             "output": [{"type": "message", "role": "assistant",
-                        "content": [{"type": "output_text", "text": text}]}],
+                        "content": [{"type": "output_text", "text": text}]}, *calls],
             "usage": {"input_tokens": 5, "output_tokens": output_tokens}}
     return (f"event: response.created\ndata: {json.dumps({'type': 'response.created', 'response': resp})}\n\n"
             f"event: response.completed\ndata: {json.dumps({'type': 'response.completed', 'response': resp})}\n\n").encode()
@@ -53,9 +58,10 @@ class FakeStudent:
     """The student vLLM: records bodies, answers with SSE (``sse``, default a
     plain message), or fails the first ``fail_first`` requests with ``fail_status``."""
 
-    def __init__(self, fail_first=0, fail_status=503, sse=None):
+    def __init__(self, fail_first=0, fail_status=503, sse=None, sse_seq=None):
         self.bodies, self.fail_first, self.fail_status = [], fail_first, fail_status
         self.sse = sse
+        self.sse_seq = list(sse_seq or [])  # replies in order, then ``sse``
         owner = self
 
         class H(BaseHTTPRequestHandler):
@@ -70,7 +76,7 @@ class FakeStudent:
                     self.send_response(owner.fail_status)
                     self.send_header("Content-Type", "application/json")
                 else:
-                    data = owner.sse or completed_sse()
+                    data = (owner.sse_seq.pop(0) if owner.sse_seq else None) or owner.sse or completed_sse()
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(data)))
@@ -247,9 +253,11 @@ class RetryTest(unittest.TestCase):
 class VllmStreamTest(unittest.TestCase):
     """The proxy fixes vLLM 0.20's stream on the way to Codex (codex_stream)."""
 
-    def run_case(self, case):
+    def run_case(self, case, then=None):
         sse = (FIXTURES / f"vllm_stream_{case}.sse").read_bytes()
-        student = FakeStudent(sse=sse)
+        rest = (FIXTURES / f"vllm_stream_{then}.sse").read_bytes() if then else None
+        student = FakeStudent(sse=rest or sse, sse_seq=[sse] if rest else None)
+        self.student = student
         logs = []
         stepper = cs.CodexStepper(log_fn=logs.append)
         proxy = ThreadingHTTPServer(("127.0.0.1", 0), srv.make_proxy_handler(stepper, student.url))
@@ -270,14 +278,29 @@ class VllmStreamTest(unittest.TestCase):
         done = [e["item"] for e in done if e.get("type") == "response.output_item.done"]
         return stepper, logs, text, done
 
-    def test_two_calls_reach_codex_as_one(self):
-        stepper, logs, text, done = self.run_case("two_calls")
-        self.assertEqual([json.loads(i["arguments"])["cmd"] for i in done if i["type"] == "function_call"], ["ls"])
+    def test_two_calls_are_a_format_error(self):
+        # mini-swe-agent: two actions run nothing, cost a step, and the student
+        # is told so; Codex only ever gets the next, valid reply.
+        stepper, logs, text, done = self.run_case("two_calls", then="single")
+        calls = [i for i in done if i["type"] == "function_call"]
+        self.assertEqual(len(calls), 1)
         s = stepper.summary()
-        self.assertEqual((s["extra_calls_dropped"], s["responses_ok"], s["disallowed_calls"]), (1, 1, 0))
-        self.assertIn({"type": "stream_fix", "request": 1, "dropped_calls": 1, "filled_messages": 0}, logs)
-        self.assertTrue(text.rstrip().endswith("}"))
-        self.assertIn("response.completed", text)
+        self.assertEqual((s["format_errors"], s["responses_ok"], s["steps"]), (1, 2, 2))
+        self.assertIn({"type": "format_error", "request": 1, "actions": 2,
+                       "names": ["exec_command", "exec_command"]}, logs)
+        second = self.student.bodies[1][1]["input"]
+        self.assertIn("found 2 actions", json.dumps(second))
+        self.assertEqual(json.dumps(second).count("found 2 actions"), 1)
+        self.assertEqual(text.count("event: response.completed"), 1)
+
+    def test_no_call_is_a_format_error(self):
+        stepper, logs, text, done = self.run_case("no_call", then="single")
+        self.assertEqual(len([i for i in done if i["type"] == "function_call"]), 1)
+        self.assertEqual(stepper.summary()["format_errors"], 1)
+        second = self.student.bodies[1][1]["input"]
+        self.assertEqual(second[-1]["role"], "user")
+        self.assertIn("found 0 actions", json.dumps(second[-1]))
+        self.assertEqual(second[-2]["role"], "assistant")
 
     def test_text_before_call_reaches_codex(self):
         stepper, _, _, done = self.run_case("text_then_call")
@@ -285,9 +308,18 @@ class VllmStreamTest(unittest.TestCase):
         self.assertEqual(stepper.summary()["messages_filled"], 1)
         self.assertEqual(stepper.output_tokens, 32)  # usage from vLLM's response.completed
 
-    def test_clean_stream_passes_unchanged(self):
-        stepper, logs, text, _ = self.run_case("single")
-        self.assertEqual(text.encode(), (FIXTURES / "vllm_stream_single.sse").read_bytes())
+    def test_clean_stream_only_gains_the_timeout(self):
+        stepper, logs, text, done = self.run_case("single")
+        calls = [i for i in done if i["type"] == "function_call"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(json.loads(calls[0]["arguments"])["timeout_ms"], cs.COMMAND_TIMEOUT_MS)
+        # Everything except that call's done event passes byte for byte.
+        sent = (FIXTURES / "vllm_stream_single.sse").read_bytes().split(b"\n\n")
+        got = text.encode().split(b"\n\n")
+        self.assertEqual(len(sent), len(got))
+        changed = [g for s, g in zip(sent, got) if s != g]
+        self.assertEqual(len(changed), 1)
+        self.assertIn(b"response.output_item.done", changed[0])
         self.assertFalse([e for e in logs if e.get("type") == "stream_fix"])
 
 
@@ -366,14 +398,18 @@ class CodexSessionTest(unittest.TestCase):
         self.assertEqual(s.original_commit, "c0ffee")
         cfg = self.copied["e10cx-sess-1234abcd:/opt/codexhome/config.toml"]
         self.assertIn(f'base_url = "http://127.0.0.1:{s.proxy.server_address[1]}/v1"', cfg)
+        # unified_exec off, so exec_command kills a command at timeout_ms (60 s).
+        self.assertEqual(self.copied["e10cx-sess-1234abcd:/etc/codex/requirements.toml"],
+                         "[features]\nunified_exec = false\n")
         argv = self.procs[0].args
         self.assertEqual(argv[:2], ["docker", "exec"])
         self.assertIn("e10cx-sess-1234abcd", argv)
         i = argv.index("/opt/codex/bin/codex")
         self.assertEqual(argv[i + 1:i + 3], ["exec", "--json"])
         self.assertIn("--strict-config", argv)
-        self.assertTrue(argv[-1].startswith("add() is wrong\n\n"))
-        self.assertTrue(argv[-1].endswith(srv.TASK_INSTRUCTION))
+        # mini-swe-agent's task message, not E7's instruction
+        self.assertEqual(argv[-1], codex_mini.task_message("add() is wrong", ""))
+        self.assertTrue(argv[-1].startswith("Please solve this issue: add() is wrong\n"))
 
     def test_session_log_name_matches_trajectories(self):
         s = self.make()
@@ -409,7 +445,7 @@ class CodexSessionTest(unittest.TestCase):
         self.assertEqual(done["total_agent_steps"], 5)
         self.assertFalse(done["terminated"])
         actions = json.dumps(done["agent_actions"])
-        self.assertIn('exec_command({\\"cmd\\": \\"ls\\"})', actions)
+        self.assertIn('```bash\\nls\\n```', actions)  # mini-swe-agent's view of the call
         self.assertIn("2 passed in", actions)
         # As in agent_server.py, the advice is logged in advisor_feedback, not in agent_actions.
         self.assertNotIn("ADV-1", actions)

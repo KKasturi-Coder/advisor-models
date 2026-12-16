@@ -5,8 +5,8 @@ mini-swe-agent's agent server runs the student a few steps at a time: each
 steps, and returns an observation for the next advice turn. Codex instead runs
 on its own until it is done. ``CodexStepper`` makes it behave like the former.
 Every request Codex sends to the model passes through the session's proxy,
-which calls ``on_request``; one request is one student step (as in E7's Codex
-pilot). At a pause point the request is held until the next ``/step`` brings
+which calls ``on_request``; one request to the student is one student step
+(as in E7's Codex pilot), a format error included, as in mini-swe-agent. At a pause point the request is held until the next ``/step`` brings
 the advice, so the advisor (the policy being trained) decides what the student
 sees before its next step, exactly where mini-swe-agent's ``add_advice`` puts
 it.
@@ -20,16 +20,27 @@ What the request to the model looks like (``prepare_body``):
     parameters cut to ``SHELL_PARAMS``. Codex 0.164 ignores the config
     switches for this (stub findings, 22 Nov), so the proxy does it on every
     request; the tools Codex offered are logged;
-  - one tool call per response (``parallel_tool_calls`` false), so a step has at
-    most one command, as in mini-swe-agent;
-  - no reasoning fields (the student does not reason);
+  - one tool call per response (``parallel_tool_calls`` false); a reply with
+    no call or several is a format error (``check_response``), as
+    mini-swe-agent's parse_action wants exactly one bash block;
+  - no reasoning fields (the student does not reason); at most
+    MAX_REPLY_TOKENS (8,192) per reply, mini-swe-agent's;
+  - the conversation mini-swe-agent's student would see (``student_view``,
+    texts in ``codex_mini``): its system prompt and task message in place of
+    Codex's, command results as its observations and timeout message, and
+    the format errors, which Codex never sees, re-inserted;
   - every advice given so far re-applied: Codex resends its own history on each
     request, without the advice (``codex_proxy`` explains the keying);
   - the input reshaped for Qwen3-Coder's chat template as vLLM 0.20 renders it
     (``student_input``; ~/e10-cx-work/vllm-check/FINDINGS.md).
 
-A session ends when Codex exits, the 40-step cap is hit (request 41 is refused,
-as in E7), or ``fail`` is called. Errors E7's Codex runner treated as
+Commands run with mini-swe-agent's 60 s timeout (COMMAND_TIMEOUT_MS), and
+Codex never compacts the history (CODEX_CONTEXT_WINDOW).
+
+A session ends when the student submits (``echo
+COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT``, as in mini-swe-agent; the proxy then
+ends Codex's turn), the 40-step cap is hit (request 41 is refused, as in E7),
+Codex exits, or ``fail`` is called. Errors E7's Codex runner treated as
 infrastructure failures, not unresolved attempts, are session errors here too.
 
 No Flask, Docker, Codex or network: unit-tested offline.
@@ -37,25 +48,58 @@ No Flask, Docker, Codex or network: unit-tested offline.
 
 import copy
 import json
+import re
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .codex_features import record_new_items, tool_names
-from .codex_proxy import _parts_text, append_text, format_advice, history_to_messages, item_key
+from . import codex_mini
+from .codex_features import _EXITED, _OUTPUT_MARK, parse_shell_call, record_new_items, tool_names
+from .codex_proxy import OUTPUT_TYPES, _parts_text, append_text, format_advice, item_key
 from .config import build_advisor_observation
 from .features import FeatureTracker
 
 STEP_LIMIT = 40
 # The one tool the student gets, and the arguments it may pass: a command and
 # where to run it, like mini-swe-agent's single bash block (stub findings
-# option (a)). write_stdin, tty and yield_time_ms are not offered, so a command
-# still running after exec_command's default yield (10 s) comes back as a
-# session id the student cannot poll: it counts as a timed-out command, where
-# mini-swe-agent waits 60 s. Codex executes the call, so the proxy cannot
-# change that default.
+# option (a)).
 ALLOWED_TOOLS = ("exec_command",)
 SHELL_PARAMS = ("cmd", "workdir")
+# Command timeout, mini-swe-agent's (agent_server.py: DockerEnvironment
+# timeout=60): a command still running after 60 s is killed and counts as a
+# timed-out step. Codex 0.164's exec_command would otherwise yield after 10 s
+# and leave the command running behind a session id the student cannot poll.
+# Two parts (Codex 0.164 source, core/src/tools/spec_plan.rs and
+# tools/handlers/unified_exec/exec_command.rs):
+#   - CODEX_REQUIREMENTS, written to /etc/codex/requirements.toml in the
+#     session container, turns unified_exec off. That is the only setting that
+#     does; exec_command is then registered "one-shot": it runs the command to
+#     completion and kills it after timeout_ms (default 10 s, not clamped), and
+#     write_stdin is not offered at all;
+#   - the proxy's StreamFixer sets timeout_ms on every exec_command call the
+#     student makes (the student is not offered the parameter), and
+#     student_input takes it out of past calls again, so the student never sees
+#     it, as mini-swe-agent's student never sees its timeout.
+COMMAND_TIMEOUT_MS = 60_000
+# Codex 0.164 cuts a command's output to its truncation limit (10,000 bytes
+# for an unknown model) before the proxy sees it; mini-swe-agent shows the
+# first and last 5,000 characters of anything over 10,000 with a warning. The
+# call gets a large max_output_tokens and Codex a large tool_output_token_limit
+# (codex_config), so the proxy sees the whole output and applies
+# mini-swe-agent's rule itself (codex_mini.observation).
+COMMAND_MAX_OUTPUT_TOKENS = 1_000_000
+# mini-swe-agent's per-reply limit (LitellmModel's default max_tokens).
+MAX_REPLY_TOKENS = 8192
+CODEX_REQUIREMENTS_PATH = "/etc/codex/requirements.toml"
+CODEX_REQUIREMENTS = "[features]\nunified_exec = false\n"
+# Arguments the proxy adds to the student's calls, removed again before the
+# student sees its own history.
+INJECTED_ARGS = ("timeout_ms", "max_output_tokens")
+# Private field: an item's advice/format-error key, computed on Codex's own
+# list before anything is inserted; removed before the request goes out.
+KEY_FIELD = "_e10_key"
+_WALL_TIME = re.compile(r"^Wall time: ([0-9.]+) seconds", re.MULTILINE)
+_ENV_CONTEXT = "<environment_context>"
 # Below RemoteAgentClient's 600 s request timeout, so a slow step returns an
 # error instead of the client timing out.
 STEP_TIMEOUT_S = 570.0
@@ -66,6 +110,10 @@ def _items(body: Dict[str, Any]) -> List[Dict[str, Any]]:
     if isinstance(items, str):
         return [{"type": "message", "role": "user", "content": items}]
     return list(items or [])
+
+
+def _user_message(text: str) -> Dict[str, Any]:
+    return {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
 
 
 def filter_tools(tools: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
@@ -93,7 +141,7 @@ def apply_advice(items: List[Dict[str, Any]], advice: List[Tuple[str, str]]) -> 
     e.g. after a Codex compaction).
     """
     items = copy.deepcopy(items)
-    keys = {item_key(item, i): i for i, item in enumerate(items)}
+    keys = {item.get(KEY_FIELD) or item_key(item, i): i for i, item in enumerate(items)}
     inserts, lost = [], 0
     for key, text in advice:
         if key not in keys:
@@ -108,6 +156,93 @@ def apply_advice(items: List[Dict[str, Any]], advice: List[Tuple[str, str]]) -> 
     return items, lost
 
 
+def tag_keys(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Shallow copies of Codex's items, each with its key (``item_key``) in KEY_FIELD."""
+    return [dict(item, **{KEY_FIELD: item_key(item, i)}) for i, item in enumerate(items)]
+
+
+def command_result(output: str, command: Optional[str]) -> Optional[str]:
+    """A Codex exec_command result as mini-swe-agent shows it; None if not one.
+
+    Codex's text is a header ("Wall time: …", "Process exited with code N")
+    then "Output:" and the output. One-shot exec (unified_exec off) gives no
+    exit code when it killed the command at timeout_ms; a run that reached the
+    timeout counts as timed out either way.
+    """
+    mark = _OUTPUT_MARK.search(output)
+    if not mark:
+        return None
+    head, body = output[:mark.start()], output[mark.end():]
+    code = _EXITED.search(head)
+    wall = _WALL_TIME.search(head)
+    timed_out = code is None or (wall is not None and float(wall.group(1)) >= COMMAND_TIMEOUT_MS / 1000 - 0.5)
+    if timed_out:
+        return codex_mini.timeout_message(command or "", body)
+    return codex_mini.observation(int(code.group(1)), body)
+
+
+def mini_outputs(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Items with every shell result rewritten as mini-swe-agent's observation.
+
+    Results Codex wrote itself without a command header (e.g. "failed to parse
+    function arguments") are kept as they are.
+    """
+    commands: Dict[str, Optional[str]] = {}
+    out = []
+    for item in items:
+        if item.get("type") == "function_call":
+            commands[item.get("call_id")] = parse_shell_call(item)
+        elif item.get("type") in OUTPUT_TYPES and item.get("call_id") in commands:
+            text = command_result(_parts_text(item.get("output")), commands[item.get("call_id")])
+            if text is not None:
+                item = dict(item, output=text)
+        out.append(item)
+    return out
+
+
+def insert_hidden(items: List[Dict[str, Any]], hidden: Dict[str, List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """Items with each format-error exchange put right after the item it followed."""
+    out = []
+    for item in items:
+        out.append(item)
+        extra = hidden.get(item.get(KEY_FIELD))
+        if extra:
+            out.extend(copy.deepcopy(extra))
+    return out
+
+
+def student_view(items: List[Dict[str, Any]], advice: List[Tuple[str, str]],
+                 hidden: Dict[str, List[Dict[str, Any]]]) -> Tuple[List[Dict[str, Any]], int]:
+    """Codex's items as the student's conversation, before student_input's
+    reshaping: mini-swe-agent's results, the advice, the format errors."""
+    items, lost = apply_advice(mini_outputs(tag_keys(items)), advice)
+    return insert_hidden(items, hidden), lost
+
+
+def advisor_messages(view: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+    """The student's conversation as mini-swe-agent's message list (role,
+    content), for the advisor's observation and the session log: a tool call
+    is shown as the ```bash block mini-swe-agent's student writes, its result
+    as the user message that follows."""
+    messages: List[Dict[str, str]] = []
+    for m in student_input(view):
+        role = m.get("role")
+        if m.get("type") in OUTPUT_TYPES:
+            messages.append({"role": "user", "content": _parts_text(m.get("output"))})
+        elif role == "assistant":
+            text = _parts_text(m.get("content"))
+            for call in m.get("tool_calls") or []:
+                try:
+                    cmd = json.loads(call["function"]["arguments"]).get("cmd", "")
+                except (ValueError, KeyError, AttributeError, TypeError):
+                    cmd = call.get("function", {}).get("arguments", "")
+                text = f"{text}\n\n```bash\n{cmd}\n```" if text else f"```bash\n{cmd}\n```"
+            messages.append({"role": "assistant", "content": text})
+        elif role in ("system", "user"):
+            messages.append({"role": role, "content": _parts_text(m.get("content"))})
+    return messages
+
+
 def _tool_arguments(raw: Any) -> str:
     """A past call's arguments as a JSON object string vLLM can parse.
 
@@ -116,49 +251,53 @@ def _tool_arguments(raw: Any) -> str:
     wrote malformed would otherwise fail every later request of the session
     (FINDINGS 2.3). Codex already answered such a call with "failed to parse
     function arguments"; the student sees its raw text under one key.
+    Arguments the proxy added (INJECTED_ARGS) are removed.
     """
     if isinstance(raw, str):
         try:
-            if isinstance(json.loads(raw), dict):
-                return raw
+            args = json.loads(raw)
         except ValueError:
-            pass
+            args = None
+        if isinstance(args, dict):
+            if not any(k in args for k in INJECTED_ARGS):
+                return raw
+            return json.dumps({k: v for k, v in args.items() if k not in INJECTED_ARGS})
     elif raw is None:
         return "{}"
     return json.dumps({"invalid_arguments": raw if isinstance(raw, str) else json.dumps(raw)})
 
 
 def student_input(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Codex's input items reshaped for Qwen3-Coder under vLLM 0.20.
+    """The student's conversation (``student_view``) shaped for Qwen3-Coder under vLLM 0.20.
 
-    - The leading developer (and system) messages, Codex's instructions, become
-      one system message. Qwen3-Coder's template only takes messages[0] as the
-      system prompt if its role is "system"; otherwise it writes its own ("You
-      are Qwen, ...") and renders "<|im_start|>developer" turns, a role the model
-      was not trained on (FINDINGS 2.1). Later developer messages become system.
+    - The system message is mini-swe-agent's (``codex_mini.system_prompt``),
+      not Codex's: Codex's developer and system messages (its own prompt, the
+      skills and permissions blocks) and its ``<environment_context>`` user
+      message are left out, so the student sees what mini-swe-agent's sees: a
+      system prompt, then the task. A single system message also matters for
+      the template: Qwen3-Coder's only takes messages[0] as the system prompt
+      if its role is "system", and has no "developer" role (FINDINGS 2.1).
     - An assistant message and the function calls after it become one chat-format
       assistant message with ``tool_calls`` (vLLM passes such dicts through
       unchanged): one assistant turn, text then ``<tool_call>``, as Qwen3-Coder
       generated it, instead of a separate (possibly empty) text turn
       (FINDINGS 2.2). Assistant messages left with no text and no calls are dropped.
-    - Arguments are made parseable (``_tool_arguments``); reasoning items are
-      dropped (vLLM rejects encrypted reasoning; the student has none).
+    - Arguments are made parseable and the proxy's own (INJECTED_ARGS) removed
+      (``_tool_arguments``); reasoning items are dropped (vLLM rejects
+      encrypted reasoning; the student has none); KEY_FIELD is removed.
     Codex's own items are not modified.
     """
-    out: List[Dict[str, Any]] = []
-    i = 0
-    system_texts = []
-    while (i < len(items) and items[i].get("type", "message") == "message"
-           and items[i].get("role") in ("developer", "system")):
-        system_texts.append(_parts_text(items[i].get("content")))
-        i += 1
-    if system_texts:
-        out.append({"type": "message", "role": "system",
-                    "content": "\n\n".join(t for t in system_texts if t)})
+    out: List[Dict[str, Any]] = [{"type": "message", "role": "system", "content": codex_mini.system_prompt()}]
     turn: Optional[Dict[str, Any]] = None  # the assistant turn being built
-    for item in items[i:]:
+    for item in items:
+        item = {k: v for k, v in item.items() if k != KEY_FIELD}
         item_type = item.get("type", "message")
         if item_type == "reasoning":
+            continue
+        if item_type == "message" and item.get("role") in ("developer", "system"):
+            continue
+        if (item_type == "message" and item.get("role") == "user"
+                and _parts_text(item.get("content")).lstrip().startswith(_ENV_CONTEXT)):
             continue
         if item_type == "message" and item.get("role") == "assistant":
             turn = {"role": "assistant", "content": _parts_text(item.get("content"))}
@@ -173,8 +312,6 @@ def student_input(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             turn.setdefault("tool_calls", []).append(call)
             continue
         turn = None
-        if item_type == "message" and item.get("role") == "developer":
-            item = dict(item, role="system")
         out.append(copy.deepcopy(item))
     return [m for m in out
             if not ("type" not in m and m.get("role") == "assistant"
@@ -187,6 +324,7 @@ def prepare_body(body: Dict[str, Any], items: List[Dict[str, Any]], model: str) 
     out["model"] = model
     out["tools"] = filter_tools(body.get("tools"))
     out["parallel_tool_calls"] = False
+    out["max_output_tokens"] = MAX_REPLY_TOKENS
     out.pop("reasoning", None)
     include = [x for x in out.get("include") or [] if not str(x).startswith("reasoning")]
     if include:
@@ -233,9 +371,15 @@ class CodexStepper:
         self.output_tokens = 0
         self.failed_requests = 0
         self.disallowed_calls = 0
-        self.extra_calls_dropped = 0   # tool calls after the first in a response (codex_stream)
+        self.extra_calls_dropped = 0   # calls the StreamFixer dropped (none since format errors: kept as a check)
         self.messages_filled = 0       # empty message items given their streamed text
         self.advice_lost = 0
+        # Format errors (a reply with no exec_command call, or several): the
+        # student's reply and mini-swe-agent's format error, which Codex never
+        # sees, kept by the key of the item they follow (check_response).
+        self.hidden: Dict[str, List[Dict[str, Any]]] = {}
+        self.format_errors = 0
+        self.submitted = False         # echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT ran
 
     # ------------------------------------------------------------ proxy side
 
@@ -255,9 +399,18 @@ class CodexStepper:
         with self.cond:
             if self.finished:
                 return None
+            items = _items(body)
+            if self._submission(items[self.n_items_seen:]):
+                # mini-swe-agent's Submitted: the session ends after that
+                # command; the proxy tells Codex its turn is over.
+                self.submitted = True
+                self.finished = True
+                self.finish_reason = "submitted"
+                self.log({"type": "submitted", "request": self.n_requests})
+                self.cond.notify_all()
+                return None
             self.n_requests += 1
             n = self.n_requests
-            items = _items(body)
             if n > 1:
                 record_new_items(self.features, items[self.n_items_seen:], self.diff_hash_fn)
             self.n_items_seen = len(items)
@@ -293,13 +446,68 @@ class CodexStepper:
                     return None
                 key = item_key(items[-1], len(items) - 1) if items else f"message@{len(items)}"
                 # Empty advice still gets the wrapper, as mini-swe-agent's add_advice.
-                self.advice.append((key, format_advice(self.pending_advice)))
+                # It goes on the last message the student saw: a format error
+                # if the last reply was one, else Codex's last item.
+                text = format_advice(self.pending_advice)
+                tail = self.hidden.get(key)
+                if tail:
+                    if not append_text(tail[-1], text):
+                        tail.append(_user_message(text))
+                else:
+                    self.advice.append((key, text))
                 self.pending_advice = None
                 self.paused_n = None
 
-            with_advice, lost = apply_advice(items, self.advice)
+            view, lost = student_view(items, self.advice, self.hidden)
             self.advice_lost = max(self.advice_lost, lost)
-            return prepare_body(body, with_advice, self.model)
+            return prepare_body(body, view, self.model)
+
+    def _submission(self, new_items: List[Dict[str, Any]]) -> bool:
+        """A new shell result whose output's first line is the submit marker."""
+        for item in new_items:
+            if item.get("type") in OUTPUT_TYPES:
+                text = _parts_text(item.get("output"))
+                mark = _OUTPUT_MARK.search(text)
+                if mark and codex_mini.is_submission(text[mark.end():]):
+                    return True
+        return False
+
+    def check_response(self, response: Optional[Dict[str, Any]], text: str = "") -> bool:
+        """True if the reply has exactly one exec_command call, as
+        mini-swe-agent's parse_action wants exactly one bash block.
+
+        Otherwise the reply is not passed to Codex: the reply (``text``, its
+        streamed words, and its calls) and mini-swe-agent's format error are
+        kept to show the student after the last item, and the proxy asks the
+        student again, which is the next step, as mini-swe-agent's format
+        error costs a step.
+        """
+        output = (response or {}).get("output") or []
+        calls = [i for i in output if i.get("type") == "function_call"]
+        if len(calls) == 1 and calls[0].get("name") in ALLOWED_TOOLS:
+            return True
+        with self.cond:
+            items = self.last_items
+            key = item_key(items[-1], len(items) - 1) if items else "message@0"
+            extra: List[Dict[str, Any]] = []
+            if text:
+                extra.append({"type": "message", "role": "assistant",
+                              "content": [{"type": "output_text", "text": text}]})
+            error = codex_mini.format_error(len(calls))
+            if calls:
+                for i, call in enumerate(calls):
+                    extra.append({"type": "function_call", "call_id": call.get("call_id"),
+                                  "name": call.get("name"), "arguments": call.get("arguments")})
+                for i, call in enumerate(calls):
+                    extra.append({"type": "function_call_output", "call_id": call.get("call_id"),
+                                  "output": error if i == 0 else ""})
+            else:
+                extra.append(_user_message(error))
+            self.hidden.setdefault(key, []).extend(extra)
+            self.format_errors += 1
+            self.log({"type": "format_error", "request": self.n_requests, "actions": len(calls),
+                      "names": [c.get("name") for c in calls]})
+            return False
 
     def record_response(self, response: Optional[Dict[str, Any]], ok: bool) -> None:
         """A finished model response (``response.completed``), or a failed request."""
@@ -407,9 +615,9 @@ class CodexStepper:
         if error:
             result["error"] = error
         if not terminated:
-            items, _ = apply_advice(self.last_items, self.advice)
+            items, _ = student_view(self.last_items, self.advice, self.hidden)
             result["observation"], _, _, _ = build_advisor_observation(
-                agent_history=history_to_messages(items), rolling_summary="",
+                agent_history=advisor_messages(items), rolling_summary="",
                 last_summarized_step=0, current_step=steps)
             result["features"] = self.features.snapshot(advice_turn=self.step_counter)
         else:
@@ -425,6 +633,8 @@ class CodexStepper:
                 "error": self.error,
                 "advice_delivered": len(self.advice),
                 "advice_lost": self.advice_lost,
+                "format_errors": self.format_errors,
+                "submitted": self.submitted,
                 "offered_tools": self.offered_tools,
                 "responses_ok": self.responses_ok,
                 "output_tokens": self.output_tokens,
@@ -435,7 +645,17 @@ class CodexStepper:
             }
 
 
-def codex_config(proxy_port: int, model: str = "student", context_window: int = 65536,
+# What Codex is told the model's context window is. Codex compacts (summarizes
+# and drops) history at 90% of it, and no setting turns that off; mini-swe-agent
+# never compacts. Far above the student's real 65,536 (vLLM --max-model-len),
+# so Codex never compacts and an over-long conversation fails at vLLM, as
+# under mini-swe-agent.
+CODEX_CONTEXT_WINDOW = 100_000_000
+# Codex's cut of a command's output (COMMAND_MAX_OUTPUT_TOKENS explains).
+CODEX_TOOL_OUTPUT_TOKEN_LIMIT = 1_000_000
+
+
+def codex_config(proxy_port: int, model: str = "student", context_window: int = CODEX_CONTEXT_WINDOW,
                  host: str = "127.0.0.1") -> str:
     """config.toml for the student's Codex.
 
@@ -447,7 +667,10 @@ def codex_config(proxy_port: int, model: str = "student", context_window: int = 
     set is enforced by prepare_body, not here. These switches only remove what
     they can, so fewer tools are offered at all: request_user_input (the
     [tools] table; a bare false fails --strict-config), web search, and the
-    feature-gated tools. context_window is the student's --max-model-len.
+    feature-gated tools. context_window is CODEX_CONTEXT_WINDOW (no
+    compaction), tool_output_token_limit CODEX_TOOL_OUTPUT_TOKEN_LIMIT. The
+    system prompt Codex sends is replaced by the proxy (student_input), and
+    unified_exec is turned off by CODEX_REQUIREMENTS, not here.
     host is where Codex reaches the proxy: 127.0.0.1 on the Spark (host network),
     the agent pod's IP on Nautilus (E10_PROXY_HOST).
     """
@@ -459,6 +682,7 @@ def codex_config(proxy_port: int, model: str = "student", context_window: int = 
 model_provider = "e10cx"
 web_search = "disabled"
 model_context_window = {context_window}
+tool_output_token_limit = {CODEX_TOOL_OUTPUT_TOKEN_LIMIT}
 
 [features]
 {features}

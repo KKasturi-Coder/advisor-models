@@ -19,6 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from advisor_models.swe_smith import codex_mini
 from advisor_models.swe_smith import codex_session as cs
 from advisor_models.swe_smith.codex_proxy import ADVICE_WRAPPER, format_advice
 
@@ -211,10 +212,10 @@ class AdviceTest(unittest.TestCase):
                 continue
             self.assertEqual(advice_count(out, "ADV-ONE"), 1, f"request {n}")
             self.assertEqual(advice_count(out, "ADV-TWO"), 1 if n >= 6 else 0, f"request {n}")
-            # always on the task message, never moved (input[2] once Codex's two
-            # developer messages are merged into one system message)
-            self.assertEqual(out["input"][2]["content"][0]["text"], "fix add")
-            self.assertIn("ADV-ONE", json.dumps(out["input"][2]))
+            # always on the task message, never moved (input[1]: mini-swe-agent's
+            # system prompt, then the task; Codex's environment_context left out)
+            self.assertEqual(out["input"][1]["content"][0]["text"], "fix add")
+            self.assertIn("ADV-ONE", json.dumps(out["input"][1]))
 
     def test_codex_bodies_are_not_modified(self):
         bodies = session_bodies()
@@ -239,7 +240,9 @@ class AdviceTest(unittest.TestCase):
         # build_advisor_observation's window: the last 10 messages, i.e. the
         # five calls and outputs since the advice; no Codex system prompt.
         self.assertTrue(obs.startswith("## Most Recent Agent Actions and Observations (last 10 messages)"))
-        self.assertIn('[assistant]: exec_command({"cmd": "ls"})', obs)
+        # mini-swe-agent's view: the call as a bash block, the result as its observation
+        self.assertIn("[assistant]: ```bash\nls\n```", obs)
+        self.assertIn("<returncode>0</returncode>", obs)
         self.assertIn("2 passed in", obs)
         self.assertNotIn("You are Codex", obs)
         self.assertNotIn("sleep 3", obs)  # step 6 has not run yet
@@ -404,25 +407,24 @@ class StudentInputTest(unittest.TestCase):
     """prepare_body's reshaping for Qwen3-Coder under vLLM 0.20
     (~/e10-cx-work/vllm-check/FINDINGS.md, section 2)."""
 
-    def test_developer_messages_become_one_system_message(self):
+    def test_codex_prompt_replaced_by_mini_swe_agents(self):
         body = read_jsonl("request_codex_config.jsonl")[0]
         self.assertEqual([i.get("role") for i in body["input"]], ["developer", "developer", "user", "user"])
         out = cs.prepare_body(body, body["input"], "student")["input"]
-        self.assertEqual([i.get("role") for i in out], ["system", "user", "user"])
-        system = out[0]["content"]
-        self.assertIsInstance(system, str)
-        self.assertTrue(system.startswith(body["input"][0]["content"][0]["text"]))
-        self.assertIn(body["input"][1]["content"][0]["text"], system)
-        self.assertEqual(out[1:], body["input"][2:])
+        # Codex's prompt, skills/permissions block and environment_context are gone
+        self.assertEqual([i.get("role") for i in out], ["system", "user"])
+        self.assertEqual(out[0]["content"], codex_mini.system_prompt())
+        self.assertEqual(out[1], body["input"][3])
+        self.assertNotIn("Codex", json.dumps(out))
+        self.assertNotIn("environment_context", json.dumps(out))
 
-    def test_later_developer_message_becomes_system(self):
+    def test_later_developer_message_dropped(self):
         items = [{"type": "message", "role": "developer", "content": "D"},
                  {"type": "message", "role": "user", "content": "task"},
                  {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "later"}]}]
         out = cs.student_input(items)
-        self.assertEqual([i["role"] for i in out], ["system", "user", "system"])
-        self.assertEqual(out[0]["content"], "D")
-        self.assertEqual(out[2]["content"], [{"type": "input_text", "text": "later"}])
+        self.assertEqual([i["role"] for i in out], ["system", "user"])
+        self.assertEqual(out[1]["content"], "task")
 
     def test_calls_become_assistant_tool_calls(self):
         body = session_bodies()[-1]
@@ -445,22 +447,22 @@ class StudentInputTest(unittest.TestCase):
                 "content": [{"type": "output_text", "text": "Let me look."}]}
         empty = {"type": "message", "role": "assistant", "status": "completed", "content": []}
         user = {"type": "message", "role": "user", "content": "task"}
-        self.assertEqual(cs.student_input([user, text, call, out_item])[1],
+        self.assertEqual(cs.student_input([user, text, call, out_item])[2],
                          {"role": "assistant", "content": "Let me look.",
                           "tool_calls": [{"id": "c1", "type": "function",
                                           "function": {"name": "exec_command", "arguments": '{"cmd": "ls"}'}}]})
         out = cs.student_input([user, empty, call, out_item])
-        self.assertEqual(len(out), 3)
-        self.assertEqual(out[1]["content"], "")
-        self.assertEqual(len(out[1]["tool_calls"]), 1)
-        # a final answer with no call stays a plain assistant turn; an empty one goes
-        self.assertEqual(cs.student_input([user, text])[1], {"role": "assistant", "content": "Let me look."})
-        self.assertEqual(cs.student_input([user, empty]), [user])
+        self.assertEqual(len(out), 4)
+        self.assertEqual(out[2]["content"], "")
+        self.assertEqual(len(out[2]["tool_calls"]), 1)
+        # a reply with no call stays a plain assistant turn; an empty one goes
+        self.assertEqual(cs.student_input([user, text])[2], {"role": "assistant", "content": "Let me look."})
+        self.assertEqual(cs.student_input([user, empty])[1:], [user])
 
     def test_malformed_arguments_made_parseable(self):
         for raw in ('{"cmd": "ls"', "not json", "[1, 2]", "", None):
             items = [{"type": "function_call", "name": "exec_command", "call_id": "c", "arguments": raw}]
-            args = cs.student_input(items)[0]["tool_calls"][0]["function"]["arguments"]
+            args = cs.student_input(items)[1]["tool_calls"][0]["function"]["arguments"]
             parsed = json.loads(args)
             self.assertIsInstance(parsed, dict, raw)
             if raw not in (None,):
@@ -473,7 +475,7 @@ class StudentInputTest(unittest.TestCase):
                  {"type": "reasoning", "id": "r", "summary": [], "encrypted_content": "xx"},
                  {"type": "function_call", "name": "exec_command", "call_id": "c", "arguments": "{}"}]
         out = cs.student_input(items)
-        self.assertEqual([i.get("type", i.get("role")) for i in out], ["message", "assistant"])
+        self.assertEqual([i.get("type", i.get("role")) for i in out], ["message", "message", "assistant"])
 
     def test_codex_items_not_modified(self):
         body = session_bodies()[-1]
@@ -487,7 +489,7 @@ class StudentInputTest(unittest.TestCase):
                                                     ("function_call_output:call_04", format_advice("A2"))])
         out = cs.prepare_body(body, items, "student")["input"]
         self.assertEqual(json.dumps(out).count("advisor specializing"), 2)
-        self.assertTrue(out[2]["content"][-1]["text"].endswith(format_advice("A1")))
+        self.assertTrue(out[1]["content"][-1]["text"].endswith(format_advice("A1")))
         self.assertTrue(out[-1]["output"].endswith(format_advice("A2")))
 
 
@@ -523,3 +525,16 @@ class ConfigTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InjectedArgsTest(unittest.TestCase):
+    """The proxy's timeout_ms never reaches the student's view of its history."""
+
+    def test_timeout_removed_from_past_calls(self):
+        self.assertEqual(json.loads(cs._tool_arguments('{"cmd": "ls", "timeout_ms": 60000}')), {"cmd": "ls"})
+        self.assertEqual(cs._tool_arguments('{"cmd": "ls"}'), '{"cmd": "ls"}')
+
+    def test_timeout_param_not_offered(self):
+        tools = [{"type": "function", "name": "exec_command", "parameters": {
+            "type": "object", "properties": {"cmd": {}, "workdir": {}, "timeout_ms": {}}, "required": ["cmd"]}}]
+        self.assertEqual(set(cs.filter_tools(tools)[0]["parameters"]["properties"]), {"cmd", "workdir"})

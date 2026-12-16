@@ -15,6 +15,12 @@ qwen3_coder parser (~/e10-cx-work/vllm-check/FINDINGS.md, section 3):
      ``parallel_tool_calls`` says, and Codex runs them all in one step
      (FINDINGS 3.3). mini-swe-agent takes exactly one action per step, so the
      fixer drops every function call after the first: all of its events.
+  3. Command timeout: ``exec_command`` calls get ``timeout_ms`` (the harness's
+     60 s, mini-swe-agent's) in the ``output_item.done`` item Codex runs, so
+     Codex's one-shot exec kills a command after 60 s instead of its 10 s
+     default (``codex_session.COMMAND_TIMEOUT_MS`` explains), and a large
+     ``max_output_tokens`` so Codex does not cut the output
+     (``codex_session.COMMAND_MAX_OUTPUT_TOKENS``).
 
 Everything else passes through byte for byte. ``StreamFixer`` works on
 whole SSE events (split on a blank line), so it is fed raw chunks in any
@@ -25,8 +31,15 @@ import json
 from typing import Any, Dict, List, Optional, Set
 
 
+TIMEOUT_TOOLS = ("exec_command",)
+
+
 class StreamFixer:
-    def __init__(self) -> None:
+    def __init__(self, command_timeout_ms: Optional[int] = None,
+                 command_max_output_tokens: Optional[int] = None) -> None:
+        self.command_timeout_ms = command_timeout_ms
+        self.command_max_output_tokens = command_max_output_tokens
+        self.timeouts_set = 0
         self._buf = b""
         self._text: Dict[str, str] = {}        # message item id -> streamed text
         self._seen_call = False
@@ -36,6 +49,11 @@ class StreamFixer:
         self.filled_messages = 0
 
     # ------------------------------------------------------------ public
+
+    @property
+    def text(self) -> str:
+        """The reply's own words: every message item's streamed text."""
+        return "".join(self._text.values())
 
     def feed(self, chunk: bytes) -> bytes:
         """Bytes to pass on to Codex for this chunk (whole events only)."""
@@ -113,6 +131,12 @@ class StreamFixer:
                 part["text"] = text
                 return True
             return False
+        if (etype == "response.output_item.done" and item and item.get("type") == "function_call"
+                and item.get("name") in TIMEOUT_TOOLS and self.command_timeout_ms is not None):
+            if self._set_timeout(item):
+                self.timeouts_set += 1
+                return True
+            return False
         if etype == "response.output_item.done" and item and item.get("type") == "message":
             text = self._text.get(item.get("id"))
             if text and not _has_text(item.get("content")):
@@ -121,6 +145,29 @@ class StreamFixer:
                 return True
             return False
         return False
+
+
+    def _set_timeout(self, holder: Dict[str, Any]) -> bool:
+        """Put timeout_ms (and max_output_tokens) into holder["arguments"];
+        False if unchanged or not a JSON object.
+
+        Malformed arguments are left alone: Codex answers them with a parse error.
+        """
+        raw = holder.get("arguments")
+        try:
+            args = json.loads(raw) if isinstance(raw, str) else None
+        except ValueError:
+            return False
+        if not isinstance(args, dict):
+            return False
+        want = {"timeout_ms": self.command_timeout_ms}
+        if self.command_max_output_tokens is not None:
+            want["max_output_tokens"] = self.command_max_output_tokens
+        if all(args.get(k) == v for k, v in want.items()):
+            return False
+        args.update(want)
+        holder["arguments"] = json.dumps(args)
+        return True
 
 
 def _has_text(content: Any) -> bool:

@@ -130,3 +130,39 @@ class TwoCallsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CommandTimeoutTest(unittest.TestCase):
+    """exec_command calls get timeout_ms in the item Codex runs."""
+
+    def run_fixer(self, events, timeout_ms=60000):
+        f = StreamFixer(timeout_ms)
+        raw = b"".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode() for e in events)
+        out = f.feed(raw) + f.finish()
+        got = [json.loads(chunk.split(b"data: ", 1)[1]) for chunk in out.split(b"\n\n") if b"data: " in chunk]
+        return f, got
+
+    def call_done(self, args, name="exec_command"):
+        return {"type": "response.output_item.done", "output_index": 0,
+                "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": name,
+                         "arguments": args, "status": "completed"}}
+
+    def test_timeout_added(self):
+        f, got = self.run_fixer([self.call_done('{"cmd": "pytest -q"}')])
+        self.assertEqual(json.loads(got[0]["item"]["arguments"]), {"cmd": "pytest -q", "timeout_ms": 60000})
+        self.assertEqual(f.timeouts_set, 1)
+
+    def test_student_timeout_overridden(self):
+        _, got = self.run_fixer([self.call_done('{"cmd": "sleep 99", "timeout_ms": 1000}')])
+        self.assertEqual(json.loads(got[0]["item"]["arguments"])["timeout_ms"], 60000)
+
+    def test_malformed_arguments_left_alone(self):
+        f, got = self.run_fixer([self.call_done('{"cmd": "ls"')])
+        self.assertEqual(got[0]["item"]["arguments"], '{"cmd": "ls"')
+        self.assertEqual(f.timeouts_set, 0)
+
+    def test_other_tools_and_no_timeout_untouched(self):
+        _, got = self.run_fixer([self.call_done('{"x": 1}', name="write_stdin")])
+        self.assertEqual(got[0]["item"]["arguments"], '{"x": 1}')
+        _, got = self.run_fixer([self.call_done('{"cmd": "ls"}')], timeout_ms=None)
+        self.assertEqual(got[0]["item"]["arguments"], '{"cmd": "ls"}')

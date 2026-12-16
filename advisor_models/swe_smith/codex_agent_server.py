@@ -22,8 +22,10 @@ Each session:
     http://127.0.0.1:8110/v1, served name "student") with E7's retry loop.
     While a request is held the proxy has already started its SSE response
     and sends ``: keepalive`` comments, so Codex does not time out;
-  - ``codex exec`` started at create time with the problem statement and E7's
-    task instruction; its first request waits for the first /step's advice.
+  - ``codex exec`` started at create time with mini-swe-agent's task message
+    (codex_mini); its first request waits for the first /step's advice;
+  - /etc/codex/requirements.toml turning unified_exec off, so commands run
+    with mini-swe-agent's 60 s timeout (codex_session.COMMAND_TIMEOUT_MS).
 
 Session logs go to ``--log-dir`` as ``<YYYYmmdd_HHMMSS>_<instance>_<sid8>.jsonl``
 (the name trajectories.save_student_files looks for), with agent_server.py's
@@ -60,9 +62,10 @@ from .codex_proxy import (
     RETRY_STATUSES,
     UPSTREAM_ATTEMPTS,
     _completed_response,
-    history_to_messages,
 )
-from .codex_session import CodexStepper, codex_config
+from . import codex_mini
+from .codex_session import (CODEX_REQUIREMENTS, CODEX_REQUIREMENTS_PATH, COMMAND_MAX_OUTPUT_TOKENS,
+                            COMMAND_TIMEOUT_MS, CodexStepper, advisor_messages, codex_config, student_view)
 from .codex_stream import StreamFixer
 from .container_backend import KubeBackend, use_k8s
 from .features import diff_hash
@@ -75,11 +78,6 @@ REPO_DIR = "/testbed"
 CODEX_DIR = "/opt/codex"
 CODEX_HOME = "/opt/codexhome"
 STUDENT_MODEL = "student"
-# E7's Codex pilot (eval_codex.py), copied: importing it needs litellm.
-TASK_INSTRUCTION = (
-    "Fix the issue above in the repository at /testbed. Edit non-test source "
-    "files only; do not modify the tests."
-)
 CODEX_TIMEOUT_S = 45 * 60
 KEEPALIVE_S = 15.0
 
@@ -98,6 +96,25 @@ def _sse_failed(message: str) -> bytes:
                "response": {"id": f"resp_e10cx_{uuid.uuid4().hex[:8]}", "status": "failed",
                             "error": {"code": "server_error", "message": message}}}
     return f"event: response.failed\ndata: {json.dumps(payload)}\n\n".encode()
+
+
+def _sse_final_message(text: str) -> bytes:
+    """A complete response with one assistant message and no tool call: Codex
+    takes it as the end of its turn and exits."""
+    rid = f"resp_e10cx_{uuid.uuid4().hex[:8]}"
+    item = {"type": "message", "id": f"msg_e10cx_{uuid.uuid4().hex[:8]}", "role": "assistant",
+            "status": "completed", "content": [{"type": "output_text", "text": text, "annotations": []}]}
+    events = [
+        {"type": "response.created", "response": {"id": rid, "status": "in_progress", "output": []}},
+        {"type": "response.output_item.added", "output_index": 0, "item": dict(item, content=[])},
+        {"type": "response.output_item.done", "output_index": 0, "item": item},
+        {"type": "response.completed", "response": {
+            "id": rid, "object": "response", "status": "completed", "output": [item],
+            "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
+                      "input_tokens_details": {"cached_tokens": 0},
+                      "output_tokens_details": {"reasoning_tokens": 0}}}},
+    ]
+    return b"".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode() for e in events)
 
 
 def turn_failures(events_path: Path) -> List[str]:
@@ -180,79 +197,88 @@ def make_proxy_handler(stepper: CodexStepper, student_url: str):
             started = [False]
 
             def on_pause():
-                self._start_stream()
-                started[0] = True
+                if not started[0]:
+                    self._start_stream()
+                    started[0] = True
 
-            out = stepper.on_request(body, on_pause=on_pause,
-                                     keepalive=lambda: self._chunk(b": keepalive\n\n"),
-                                     keepalive_s=KEEPALIVE_S)
-            if out is None:
-                message = "step cap reached" if stepper.cap_hit else "session ended"
-                if started[0]:
-                    self._chunk(_sse_failed(message))
-                    self._end()
-                else:
-                    self._send_json(400, {"error": {"message": message, "type": "invalid_request_error"}})
-                return
+            def ask():
+                return stepper.on_request(body, on_pause=on_pause,
+                                          keepalive=lambda: self._chunk(b": keepalive\n\n"),
+                                          keepalive_s=KEEPALIVE_S)
 
-            # Model errors are retried here with backoff, as in E7's proxy; one
-            # Codex request is one step however many attempts it takes.
-            resp, detail = None, ""
-            for attempt in range(1, UPSTREAM_ATTEMPTS + 1):
-                try:
-                    resp = requests.post(self._upstream(), json=out, stream=True, timeout=600,
-                                         headers={"Accept": self.headers.get("Accept", "text/event-stream")})
-                except requests.RequestException as e:
-                    resp, status, detail = None, None, repr(e)[:2000]
-                else:
-                    if resp.status_code < 400:
+            # One Codex request can take several student steps: a reply that is
+            # not exactly one exec_command call is a format error (as
+            # mini-swe-agent's), shown to the student and asked again
+            # (stepper.check_response). Each reply is therefore read whole
+            # before any of it goes to Codex; the stream is opened first, so
+            # Codex waits on an open stream (stream_idle_timeout_ms 1 h).
+            out = ask()
+            while True:
+                if out is None:
+                    if stepper.submitted:
+                        # mini-swe-agent's Submitted: end Codex's turn cleanly.
+                        if not started[0]:
+                            self._start_stream()
+                        self._chunk(_sse_final_message(codex_mini.SUBMIT_MARKERS[1]))
+                        self._end()
+                        return
+                    message = "step cap reached" if stepper.cap_hit else "session ended"
+                    if started[0]:
+                        self._chunk(_sse_failed(message))
+                        self._end()
+                    else:
+                        self._send_json(400, {"error": {"message": message, "type": "invalid_request_error"}})
+                    return
+                if not started[0]:
+                    on_pause()
+
+                # Model errors are retried here with backoff, as in E7's proxy; one
+                # request to the student is one step however many attempts it takes.
+                resp, detail = None, ""
+                for attempt in range(1, UPSTREAM_ATTEMPTS + 1):
+                    try:
+                        resp = requests.post(self._upstream(), json=out, stream=True, timeout=600,
+                                             headers={"Accept": "text/event-stream"})
+                    except requests.RequestException as e:
+                        resp, status, detail = None, None, repr(e)[:2000]
+                    else:
+                        if resp.status_code < 400 and "text/event-stream" in resp.headers.get("Content-Type", ""):
+                            break
+                        status, detail = resp.status_code, resp.text[:2000]
+                    stepper.log({"type": "upstream_error", "status": status, "attempt": attempt, "body": detail})
+                    if status is not None and status < 400:
+                        break  # not an event stream: not retried
+                    if status is not None and status not in RETRY_STATUSES:
                         break
-                    status, detail = resp.status_code, resp.text[:2000]
-                stepper.log({"type": "upstream_error", "status": status, "attempt": attempt, "body": detail})
-                if status is not None and status not in RETRY_STATUSES:
-                    break
-                if attempt < UPSTREAM_ATTEMPTS:
-                    time.sleep(min(RETRY_BACKOFF_S * 2 ** (attempt - 1), RETRY_BACKOFF_MAX_S))
+                    if attempt < UPSTREAM_ATTEMPTS:
+                        time.sleep(min(RETRY_BACKOFF_S * 2 ** (attempt - 1), RETRY_BACKOFF_MAX_S))
 
-            if resp is None or resp.status_code >= 400:
-                stepper.record_response(None, ok=False)
-                message = f"e10cx proxy: model request failed: {detail[:500]}"
-                if started[0]:
-                    self._chunk(_sse_failed(message))
+                if (resp is None or resp.status_code >= 400
+                        or "text/event-stream" not in resp.headers.get("Content-Type", "")):
+                    stepper.record_response(None, ok=False)
+                    self._chunk(_sse_failed(f"e10cx proxy: model request failed: {detail[:500]}"))
                     self._end()
-                else:
-                    self._send_json(resp.status_code if resp is not None else 502, {"error": {"message": message}})
-                return
+                    return
 
-            content_type = resp.headers.get("Content-Type", "text/event-stream")
-            if not started[0]:
-                self._start_stream(resp.status_code, content_type)
-            # vLLM's event stream is fixed on the way to Codex (codex_stream.py):
-            # text before a tool call filled in, calls after the first dropped.
-            fixer = StreamFixer() if "text/event-stream" in content_type else None
-            chunks, client_open = [], True
-            for chunk in resp.iter_content(chunk_size=None):
-                if not chunk:
-                    continue
-                chunks.append(chunk)
-                data = fixer.feed(chunk) if fixer else chunk
-                if client_open and data:
-                    client_open = self._chunk(data)
-            if fixer:
-                data = fixer.finish()
-                if client_open and data:
-                    client_open = self._chunk(data)
-                stepper.record_stream_fixes(fixer.dropped_calls, fixer.filled_messages)
-            self._end()
-            text = b"".join(chunks).decode("utf-8", errors="replace")
-            if "text/event-stream" in content_type:
-                completed = _completed_response(text)
-            else:
-                try:
-                    completed = json.loads(text)
-                except json.JSONDecodeError:
-                    completed = None
-            stepper.record_response(completed, ok=completed is not None)
+                raw_reply = b"".join(c for c in resp.iter_content(chunk_size=None) if c)
+                completed = _completed_response(raw_reply.decode("utf-8", errors="replace"))
+                stepper.record_response(completed, ok=completed is not None)
+                if completed is None:
+                    self._chunk(_sse_failed("e10cx proxy: model stream ended without response.completed"))
+                    self._end()
+                    return
+                # vLLM's event stream is fixed on the way to Codex (codex_stream.py):
+                # text before a tool call filled in, exec_command given the 60 s
+                # command timeout and an uncut output.
+                fixer = StreamFixer(COMMAND_TIMEOUT_MS, COMMAND_MAX_OUTPUT_TOKENS)
+                data = fixer.feed(raw_reply) + fixer.finish()
+                if stepper.check_response(completed, fixer.text):
+                    stepper.record_stream_fixes(fixer.dropped_calls, fixer.filled_messages)
+                    if data:
+                        self._chunk(data)
+                    self._end()
+                    return
+                out = ask()
 
     return Handler
 
@@ -272,7 +298,9 @@ class CodexSession:
         self.original_commit: Optional[str] = None
         self.proc: Optional[subprocess.Popen] = None
         self.proxy: Optional[ThreadingHTTPServer] = None
-        self.n_messages_logged = 0
+        # As agent_server.py's step log: only messages after the system prompt
+        # and the task (advisor_messages' first two).
+        self.n_messages_logged = 2
         self._log_lock = threading.Lock()
         self._cleaned = False
         # E10 on Nautilus (E10_CONTAINER_BACKEND=k8s): the session container is a
@@ -332,11 +360,17 @@ class CodexSession:
         threading.Thread(target=self.proxy.serve_forever, daemon=True).start()
         cfg = self.work_dir / "config.toml"
         cfg.write_text(codex_config(self.proxy.server_address[1], host=proxy_host))
-        self._exec("mkdir", "-p", CODEX_HOME)
+        # Managed requirements: unified_exec off, so exec_command runs a command
+        # to completion and kills it at timeout_ms (codex_session.COMMAND_TIMEOUT_MS).
+        req = self.work_dir / "requirements.toml"
+        req.write_text(CODEX_REQUIREMENTS)
+        self._exec("mkdir", "-p", CODEX_HOME, CODEX_REQUIREMENTS_PATH.rsplit("/", 1)[0])
         if self.kube:
             self.kube.copy_in(str(cfg), self.container, f"{CODEX_HOME}/config.toml")
+            self.kube.copy_in(str(req), self.container, CODEX_REQUIREMENTS_PATH)
         else:
             _docker("cp", str(cfg), f"{self.container}:{CODEX_HOME}/config.toml")
+            _docker("cp", str(req), f"{self.container}:{CODEX_REQUIREMENTS_PATH}")
 
         self._log({"type": "initialization", "timestamp": datetime.now().isoformat(),
                    "session_id": self.session_id, "instance_id": instance_id,
@@ -344,9 +378,12 @@ class CodexSession:
                    "harness": "codex", "student_model": STUDENT_MODEL, "image": image,
                    "commit": self.original_commit,
                    "problem_statement": self.instance.get("problem_statement", ""),
-                   "max_steps": self.stepper.step_limit})
+                   "max_steps": self.stepper.step_limit, "command_timeout_ms": COMMAND_TIMEOUT_MS})
 
-        task = f"{self.instance.get('problem_statement', '')}\n\n{TASK_INSTRUCTION}"
+        # mini-swe-agent's task message (codex_mini.INSTANCE_TEMPLATE), with the
+        # container's uname as agent_server.py renders it.
+        uname = self._exec("uname", "-srvm", check=False).stdout
+        task = codex_mini.task_message(self.instance.get("problem_statement", ""), uname)
         self.events_file = open(self.events_path, "w")
         self.stderr_file = open(self.work_dir / "codex_stderr.log", "w")
         codex_env = {"CODEX_HOME": CODEX_HOME, "E10CX_PROXY_KEY": "unused",
@@ -427,7 +464,9 @@ class CodexSession:
                    "total_agent_steps": self.stepper.summary()["steps"],
                    "advisor_feedback": advisor_feedback})
         result = self.stepper.step(advisor_feedback, max_steps_per_call)
-        messages = history_to_messages(self.stepper.last_items)
+        with self.stepper.cond:
+            view, _ = student_view(self.stepper.last_items, self.stepper.advice, self.stepper.hidden)
+        messages = advisor_messages(view)
         self._log({"type": "step_completion", "step": self.stepper.step_counter,
                    "total_agent_steps": result.get("total_steps"),
                    "agent_actions": messages[self.n_messages_logged:],

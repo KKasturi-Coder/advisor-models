@@ -308,13 +308,14 @@ class CodexSessionK8sTest(unittest.TestCase):
         self.assertEqual(s.proxy.server_address[0], "0.0.0.0")
         cfg = self.copied["/opt/codexhome/config.toml"]
         self.assertIn(f'base_url = "http://10.1.2.3:{s.proxy.server_address[1]}/v1"', cfg)
+        self.assertEqual(self.copied["/etc/codex/requirements.toml"], "[features]\nunified_exec = false\n")
         argv = self.popen[0].args
         self.assertEqual(argv[:4], ["kubectl", "-n", "ns-test", "exec"])
         self.assertIn("e10cx-sess-abcdef12", argv)
         self.assertIn("CODEX_HOME=/opt/codexhome", argv)
         i = argv.index("/opt/codex/bin/codex")
         self.assertEqual(argv[i + 1:i + 3], ["exec", "--json"])
-        self.assertTrue(argv[-1].startswith("bug\n\n"))
+        self.assertTrue(argv[-1].startswith("Please solve this issue: bug\n"))
         s.cleanup()
         self.assertIn(("delete", "e10cx-sess-abcdef12"), self.kube_calls)
 
