@@ -36,7 +36,7 @@ try:
 except Exception:  # pragma: no cover - depends on the machine
     HAVE_SWESMITH = False
 
-K8S_ENV = {"E10_CONTAINER_BACKEND": "k8s", "E10_K8S_NAMESPACE": "ns-test"}
+K8S_ENV = {"E10_CONTAINER_BACKEND": "k8s", "E10_K8S_NAMESPACE": "ns-test", "E10_DELETE_AFTER": "2027-01-31"}
 
 
 class LocalKube(cb.KubeBackend):
@@ -115,7 +115,8 @@ class ManifestTest(unittest.TestCase):
         m = k.manifest("e10cx-sess-1", "reg/tenacity:e10", ["sleep", "4h"], role="sess", workdir="/testbed",
                        with_codex=True)
         spec, main = m["spec"], m["spec"]["containers"][0]
-        self.assertEqual(m["metadata"]["labels"], {"app": "e10cx", "e10cx-role": "sess", "e10cx-run": "exp-10_arm-x"})
+        self.assertEqual(m["metadata"]["labels"], {"app": "e10cx", "e10cx-role": "sess", "e10cx-run": "exp-10_arm-x",
+                                                    "purpose": "e10", "delete-after": "2027-01-31"})
         self.assertEqual(m["metadata"]["ownerReferences"][0]["uid"], "uid-1")
         self.assertEqual(spec["restartPolicy"], "Never")
         self.assertFalse(spec["automountServiceAccountToken"])
@@ -127,6 +128,16 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(spec["initContainers"][0]["image"], "reg/codex:0.164")
         values = spec["affinity"]["nodeAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"][0]
         self.assertEqual(values["preference"]["matchExpressions"][0]["values"], ["n1", "n2"])
+
+    def test_delete_after_is_required(self):
+        for bad in ("", "soon"):
+            with mock.patch.dict(os.environ, {"E10_DELETE_AFTER": bad}):
+                with self.assertRaises(RuntimeError):
+                    cb.KubeBackend()
+
+    def test_purpose_label_from_env(self):
+        with mock.patch.dict(os.environ, {"E10_PURPOSE": "e10-g1"}):
+            self.assertEqual(cb.KubeBackend().purpose, "e10-g1")
 
     def test_grading_manifest_memory_and_no_codex(self):
         k = cb.KubeBackend()

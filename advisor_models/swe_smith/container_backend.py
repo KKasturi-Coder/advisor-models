@@ -31,6 +31,8 @@ and pods/exec). Settings, all from the environment:
   E10_OWNER_POD_NAME/UID  the pod that starts sandboxes (downward API); set as
                           ownerReference, so sandboxes die with it
   E10_RUN_LABEL           value of the e10cx-run label (default "unset")
+  E10_PURPOSE             value of the purpose label (default "e10")
+  E10_DELETE_AFTER        value of the delete-after label, YYYY-MM-DD (required)
   E10_PROXY_HOST          address sandboxes use to reach this pod (POD_IP)
 """
 
@@ -118,6 +120,11 @@ class KubeBackend:
         self.owner_name = os.environ.get("E10_OWNER_POD_NAME", "").strip()
         self.owner_uid = os.environ.get("E10_OWNER_POD_UID", "").strip()
         self.run_label = re.sub(r"[^A-Za-z0-9_.-]", "-", os.environ.get("E10_RUN_LABEL", "unset"))[:63]
+        # Namespace policy: every pod carries purpose and delete-after labels.
+        self.purpose = re.sub(r"[^A-Za-z0-9_.-]", "-", os.environ.get("E10_PURPOSE", "e10").strip() or "e10")[:63]
+        self.delete_after = os.environ.get("E10_DELETE_AFTER", "").strip()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", self.delete_after):
+            raise RuntimeError("E10_DELETE_AFTER must be set to a date (YYYY-MM-DD) for sandbox pod labels")
 
     # ------------------------------------------------------------ kubectl
 
@@ -172,7 +179,8 @@ class KubeBackend:
             }]
             container["volumeMounts"] = [{"name": "codex", "mountPath": "/opt/codex", "readOnly": True}]
         metadata: dict = {"name": name,
-                          "labels": {"app": "e10cx", "e10cx-role": role, "e10cx-run": self.run_label}}
+                          "labels": {"app": "e10cx", "e10cx-role": role, "e10cx-run": self.run_label,
+                                     "purpose": self.purpose, "delete-after": self.delete_after}}
         if self.owner_name and self.owner_uid:
             metadata["ownerReferences"] = [{"apiVersion": "v1", "kind": "Pod", "name": self.owner_name,
                                             "uid": self.owner_uid, "blockOwnerDeletion": False}]
